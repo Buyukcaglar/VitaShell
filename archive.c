@@ -252,6 +252,7 @@ typedef struct ArchiveFileNode {
   struct ArchiveFileNode *next;
   char *name;
   SceIoStat stat;
+  char *extract_dst; // Destination path while a single-pass extraction is pending
 } ArchiveFileNode;
 
 static ArchiveFileNode *archive_root = NULL;
@@ -407,6 +408,7 @@ void freeArchiveNodes(ArchiveFileNode *curr) {
     
     // Get next entry in this directory
     ArchiveFileNode *next = curr->next;
+    free(curr->extract_dst);
     free(curr->name);
     free(curr);
     curr = next;
@@ -699,74 +701,223 @@ int extractArchiveFile(const char *src_path, const char *dst_path, FileProcessPa
   return 1;
 }
 
-int extractArchivePath(const char *src_path, const char *dst_path, FileProcessParam *param) {
-  if (is_psarc)
-    return extractPsarcPath(src_path, dst_path, param);
-  
-  SceIoStat stat;
-  memset(&stat, 0, sizeof(SceIoStat));
+/*
+  Single-pass directory extraction.
 
-  int res = archiveFileGetstat(src_path, &stat);
-  if (res < 0)
-    return res;
-  
-  if (SCE_S_ISDIR(stat.st_mode)) {
-    FileList list;
-    memset(&list, 0, sizeof(FileList));
-    fileListGetArchiveEntries(&list, src_path, SORT_NONE);
+  Extracting a directory used to call extractArchiveFile() for every file. Each call
+  re-opens the archive (format bidding + re-reading the whole zip central directory)
+  and walks the entries from the start until it finds the requested name, so file k
+  costs k header reads/seeks. Installing a VPK with N files was O(N^2), and with a few
+  thousand small files the memory card spent nearly all its time re-reading the
+  archive (the "140 KB/s" installs).
 
-    int ret = sceIoMkdir(dst_path, 0777);
-    if (ret < 0 && ret != SCE_ERROR_ERRNO_EEXIST) {
-      fileListEmpty(&list);
-      return ret;
+  Now: create the directory tree and mark every file node with its destination path,
+  then open the archive once and stream all entries in archive order. Any marked
+  file the pass did not reach falls back to the old per-file path, so the result is
+  the same as before for unusual archives.
+*/
+static void clearExtractNodes(ArchiveFileNode *dir) {
+  ArchiveFileNode *curr;
+  for (curr = dir->child; curr; curr = curr->next) {
+    if (SCE_S_ISDIR(curr->stat.st_mode)) {
+      clearExtractNodes(curr);
+    } else {
+      free(curr->extract_dst);
+      curr->extract_dst = NULL;
+    }
+  }
+}
+
+static int prepareExtractNodes(ArchiveFileNode *dir, const char *dst_path, FileProcessParam *param,
+                               int *pending) {
+  int ret = sceIoMkdir(dst_path, 0777);
+  if (ret < 0 && ret != SCE_ERROR_ERRNO_EEXIST)
+    return ret;
+
+  if (param) {
+    if (param->value)
+      (*param->value) += DIRECTORY_SIZE;
+
+    if (param->SetProgress)
+      param->SetProgress(param->value ? *param->value : 0, param->max);
+
+    if (param->cancelHandler && param->cancelHandler())
+      return 0;
+  }
+
+  ArchiveFileNode *curr;
+  for (curr = dir->child; curr; curr = curr->next) {
+    int is_dir = SCE_S_ISDIR(curr->stat.st_mode);
+    char *new_dst_path = malloc(strlen(dst_path) + strlen(curr->name) + 2);
+    if (!new_dst_path)
+      return VITASHELL_ERROR_ILLEGAL_ADDR;
+    sprintf(new_dst_path, "%s%s%s", dst_path, curr->name, is_dir ? "/" : "");
+
+    if (is_dir) {
+      ret = prepareExtractNodes(curr, new_dst_path, param, pending);
+      free(new_dst_path);
+      if (ret <= 0)
+        return ret;
+    } else {
+      free(curr->extract_dst);
+      curr->extract_dst = new_dst_path;
+      (*pending)++;
+    }
+  }
+
+  return 1;
+}
+
+static int writeArchiveEntry(struct archive *archive, const char *dst_path, void *buf,
+                             FileProcessParam *param) {
+  SceUID fddst = sceIoOpen(dst_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+  if (fddst < 0)
+    return fddst;
+
+  while (1) {
+    int read = archive_read_data(archive, buf, TRANSFER_SIZE);
+
+    if (read < 0) {
+      sceIoClose(fddst);
+      sceIoRemove(dst_path);
+      return read;
+    }
+
+    if (read == 0)
+      break;
+
+    int written = sceIoWrite(fddst, buf, read);
+
+    if (written < 0) {
+      sceIoClose(fddst);
+      sceIoRemove(dst_path);
+      return written;
     }
 
     if (param) {
       if (param->value)
-        (*param->value) += DIRECTORY_SIZE;
+        (*param->value) += read;
 
       if (param->SetProgress)
         param->SetProgress(param->value ? *param->value : 0, param->max);
-      
+
       if (param->cancelHandler && param->cancelHandler()) {
-        fileListEmpty(&list);
+        sceIoClose(fddst);
+        sceIoRemove(dst_path);
         return 0;
       }
     }
+  }
 
-    FileListEntry *entry = list.head->next; // Ignore ..
+  sceIoClose(fddst);
+  return 1;
+}
 
-    int i;
-    for (i = 0; i < list.length - 1; i++, entry = entry->next) {
-      char *new_src_path = malloc(strlen(src_path) + strlen(entry->name) + 2);
-      snprintf(new_src_path, MAX_PATH_LENGTH, "%s%s", src_path, entry->name);
+static int extractPendingNodes(int pending, FileProcessParam *param) {
+  struct archive *archive = open_archive(archive_file);
+  if (!archive)
+    return 1; // Leave everything to the per-file fallback
 
-      char *new_dst_path = malloc(strlen(dst_path) + strlen(entry->name) + 2);
-      snprintf(new_dst_path, MAX_PATH_LENGTH, "%s%s", dst_path, entry->name);
+  void *buf = memalign(4096, TRANSFER_SIZE);
+  if (!buf) {
+    archive_read_free(archive);
+    return 1;
+  }
 
-      int ret = 0;
-      
-      if (entry->is_folder) {
-        ret = extractArchivePath(new_src_path, new_dst_path, param);
-      } else {
-        ret = extractArchiveFile(new_src_path, new_dst_path, param);
-      }
-        
-      free(new_dst_path);
-      free(new_src_path);
+  int ret = 1;
 
-      if (ret <= 0) {
-        fileListEmpty(&list);
-        return ret;
-      }
+  while (pending > 0) {
+    struct archive_entry *archive_entry;
+    int res = archive_read_next_header(archive, &archive_entry);
+    if (res != ARCHIVE_OK)
+      break; // EOF or unreadable header: the fallback handles what is left
+
+    const char *name = archive_entry_pathname(archive_entry);
+    if (!name || strlen(name) >= MAX_PATH_LENGTH)
+      continue;
+
+    // Same lookup that archiveFileOpen() matched against; the first entry of a name wins
+    ArchiveFileNode *node = findArchiveNode(name);
+    if (!node || !node->extract_dst || SCE_S_ISDIR(node->stat.st_mode))
+      continue;
+
+    ret = writeArchiveEntry(archive, node->extract_dst, buf, param);
+    free(node->extract_dst);
+    node->extract_dst = NULL;
+    pending--;
+
+    if (ret <= 0)
+      break;
+  }
+
+  free(buf);
+  archive_read_free(archive);
+
+  return ret;
+}
+
+static int extractRemainingNodes(ArchiveFileNode *dir, const char *src_path, FileProcessParam *param) {
+  ArchiveFileNode *curr;
+  for (curr = dir->child; curr; curr = curr->next) {
+    int is_dir = SCE_S_ISDIR(curr->stat.st_mode);
+    if (!is_dir && !curr->extract_dst)
+      continue;
+
+    char *new_src_path = malloc(strlen(src_path) + strlen(curr->name) + 2);
+    if (!new_src_path)
+      return VITASHELL_ERROR_ILLEGAL_ADDR;
+    sprintf(new_src_path, "%s%s%s", src_path, curr->name, is_dir ? "/" : "");
+
+    int ret;
+    if (is_dir) {
+      ret = extractRemainingNodes(curr, new_src_path, param);
+    } else {
+      ret = extractArchiveFile(new_src_path, curr->extract_dst, param);
+      free(curr->extract_dst);
+      curr->extract_dst = NULL;
     }
 
-    fileListEmpty(&list);
-  } else {
-    return extractArchiveFile(src_path, dst_path, param);
+    free(new_src_path);
+
+    if (ret <= 0)
+      return ret;
   }
 
   return 1;
+}
+
+int extractArchivePath(const char *src_path, const char *dst_path, FileProcessParam *param) {
+  if (is_psarc)
+    return extractPsarcPath(src_path, dst_path, param);
+
+  ArchiveFileNode *node = findArchiveNode(src_path + archive_path_start);
+  if (!node)
+    return VITASHELL_ERROR_ILLEGAL_ADDR;
+
+  if (!SCE_S_ISDIR(node->stat.st_mode))
+    return extractArchiveFile(src_path, dst_path, param);
+
+  char src_dir[MAX_PATH_LENGTH];
+  char dst_dir[MAX_PATH_LENGTH];
+  strncpy(src_dir, src_path, MAX_PATH_LENGTH - 2);
+  src_dir[MAX_PATH_LENGTH - 2] = '\0';
+  strncpy(dst_dir, dst_path, MAX_PATH_LENGTH - 2);
+  dst_dir[MAX_PATH_LENGTH - 2] = '\0';
+  addEndSlash(src_dir);
+  addEndSlash(dst_dir);
+
+  int pending = 0;
+  int ret = prepareExtractNodes(node, dst_dir, param, &pending);
+
+  if (ret > 0 && pending > 0)
+    ret = extractPendingNodes(pending, param);
+
+  if (ret > 0)
+    ret = extractRemainingNodes(node, src_dir, param);
+
+  clearExtractNodes(node);
+
+  return ret;
 }
 
 int archiveFileGetstat(const char *file, SceIoStat *stat) {
