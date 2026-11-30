@@ -813,15 +813,243 @@ static int writeArchiveEntry(struct archive *archive, const char *dst_path, void
   return 1;
 }
 
+/*
+  Asynchronous writer.
+
+  Extraction used to inflate a block and then wait for sceIoWrite, strictly one after
+  the other. On a Vita the memory card writes ~15 MiB/s and creating a file costs tens
+  of ms, while inflate alone runs at ~20 MiB/s, so the CPU sat idle during every write
+  and every file creation. A writer thread now performs open/write/close in order while
+  the extracting thread inflates the next block or starts the next file.
+
+  Buffers are handed out round-robin and released by the writer in the same FIFO
+  order, so the next buffer in rotation is always the oldest one in flight.
+*/
+#define WRITER_BUFFERS  4
+#define WRITER_COMMANDS 64
+
+enum {
+  WRITER_OPEN,   // path: file to create (writer frees it)
+  WRITER_WRITE,  // buf/len: write and release the buffer (len 0: only release)
+  WRITER_CLOSE,  // close the current file (removed if one of its writes failed)
+  WRITER_ABORT,  // close and remove the current file (cancel / read error)
+  WRITER_EXIT,
+};
+
+typedef struct {
+  int type;
+  char *path;
+  int buf;
+  int len;
+} WriterCommand;
+
+typedef struct {
+  SceUID thid;
+  SceUID cmd_free;
+  SceUID cmd_used;
+  SceUID buf_free;
+  WriterCommand cmds[WRITER_COMMANDS];
+  int cmd_head; // next slot the producer fills
+  int cmd_tail; // next slot the writer takes
+  void *bufs[WRITER_BUFFERS];
+  int buf_next;
+  volatile int error; // first error the writer hit, 0 if none
+} AsyncWriter;
+
+static int writer_thread(SceSize args, void *argp) {
+  AsyncWriter *w = *(AsyncWriter **)argp;
+  SceUID fd = -1;
+  char *path = NULL;
+  int file_failed = 0;
+
+  while (1) {
+    sceKernelWaitSema(w->cmd_used, 1, NULL);
+    WriterCommand cmd = w->cmds[w->cmd_tail];
+    w->cmd_tail = (w->cmd_tail + 1) % WRITER_COMMANDS;
+    sceKernelSignalSema(w->cmd_free, 1);
+
+    if (cmd.type == WRITER_EXIT)
+      break;
+
+    switch (cmd.type) {
+      case WRITER_OPEN:
+        path = cmd.path;
+        file_failed = 0;
+        // After an error nothing new is created; the producer is about to stop
+        if (w->error == 0) {
+          fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+          if (fd < 0)
+            w->error = fd;
+        }
+        break;
+
+      case WRITER_WRITE:
+        if (fd >= 0 && cmd.len > 0 && w->error == 0) {
+          int written = sceIoWrite(fd, w->bufs[cmd.buf], cmd.len);
+          if (written < 0) {
+            w->error = written;
+            file_failed = 1;
+          }
+        }
+        sceKernelSignalSema(w->buf_free, 1);
+        break;
+
+      case WRITER_CLOSE:
+      case WRITER_ABORT:
+        if (fd >= 0) {
+          sceIoClose(fd);
+          fd = -1;
+          if (cmd.type == WRITER_ABORT || file_failed)
+            sceIoRemove(path);
+        }
+        free(path);
+        path = NULL;
+        break;
+    }
+  }
+
+  if (fd >= 0)
+    sceIoClose(fd);
+  free(path);
+
+  return sceKernelExitDeleteThread(0);
+}
+
+static void writerPush(AsyncWriter *w, int type, char *path, int buf, int len) {
+  sceKernelWaitSema(w->cmd_free, 1, NULL);
+  WriterCommand *cmd = &w->cmds[w->cmd_head];
+  cmd->type = type;
+  cmd->path = path;
+  cmd->buf = buf;
+  cmd->len = len;
+  w->cmd_head = (w->cmd_head + 1) % WRITER_COMMANDS;
+  sceKernelSignalSema(w->cmd_used, 1);
+}
+
+static int writerGetBuffer(AsyncWriter *w) {
+  sceKernelWaitSema(w->buf_free, 1, NULL);
+  int idx = w->buf_next;
+  w->buf_next = (w->buf_next + 1) % WRITER_BUFFERS;
+  return idx;
+}
+
+static void writerFree(AsyncWriter *w) {
+  int i;
+  for (i = 0; i < WRITER_BUFFERS; i++)
+    free(w->bufs[i]);
+  if (w->cmd_free >= 0)
+    sceKernelDeleteSema(w->cmd_free);
+  if (w->cmd_used >= 0)
+    sceKernelDeleteSema(w->cmd_used);
+  if (w->buf_free >= 0)
+    sceKernelDeleteSema(w->buf_free);
+  free(w);
+}
+
+static AsyncWriter *writerStart() {
+  AsyncWriter *w = malloc(sizeof(AsyncWriter));
+  if (!w)
+    return NULL;
+
+  memset(w, 0, sizeof(AsyncWriter));
+  w->thid = -1;
+  w->cmd_free = sceKernelCreateSema("archive_writer_cmd_free", 0, WRITER_COMMANDS, WRITER_COMMANDS, NULL);
+  w->cmd_used = sceKernelCreateSema("archive_writer_cmd_used", 0, 0, WRITER_COMMANDS, NULL);
+  w->buf_free = sceKernelCreateSema("archive_writer_buf_free", 0, WRITER_BUFFERS, WRITER_BUFFERS, NULL);
+
+  int i, ok = w->cmd_free >= 0 && w->cmd_used >= 0 && w->buf_free >= 0;
+  for (i = 0; ok && i < WRITER_BUFFERS; i++) {
+    w->bufs[i] = memalign(4096, TRANSFER_SIZE);
+    ok = w->bufs[i] != NULL;
+  }
+
+  if (ok) {
+    w->thid = sceKernelCreateThread("archive_writer", (SceKernelThreadEntry)writer_thread,
+                                    0x10000100, 0x10000, 0, 0, NULL);
+    ok = w->thid >= 0 && sceKernelStartThread(w->thid, sizeof(AsyncWriter *), &w) >= 0;
+    if (!ok && w->thid >= 0)
+      sceKernelDeleteThread(w->thid);
+  }
+
+  if (!ok) {
+    writerFree(w);
+    return NULL;
+  }
+
+  return w;
+}
+
+// Drains the queue, stops the thread and returns the first write error (0 if none)
+static int writerFinish(AsyncWriter *w) {
+  writerPush(w, WRITER_EXIT, NULL, 0, 0);
+  sceKernelWaitThreadEnd(w->thid, NULL, NULL);
+  int error = w->error;
+  writerFree(w);
+  return error;
+}
+
+static int writeArchiveEntryAsync(struct archive *archive, const char *dst_path, AsyncWriter *w,
+                                  FileProcessParam *param) {
+  char *path = malloc(strlen(dst_path) + 1);
+  if (!path)
+    return VITASHELL_ERROR_ILLEGAL_ADDR;
+  strcpy(path, dst_path);
+
+  writerPush(w, WRITER_OPEN, path, 0, 0);
+
+  while (1) {
+    // Open or write failed in the writer (it removes the file itself)
+    if (w->error) {
+      writerPush(w, WRITER_CLOSE, NULL, 0, 0);
+      return w->error;
+    }
+
+    int idx = writerGetBuffer(w);
+    int read = archive_read_data(archive, w->bufs[idx], TRANSFER_SIZE);
+
+    if (read <= 0) {
+      writerPush(w, WRITER_WRITE, NULL, idx, 0); // release the buffer
+      if (read < 0) {
+        writerPush(w, WRITER_ABORT, NULL, 0, 0);
+        return read;
+      }
+      break;
+    }
+
+    writerPush(w, WRITER_WRITE, NULL, idx, read);
+
+    if (param) {
+      if (param->value)
+        (*param->value) += read;
+
+      if (param->SetProgress)
+        param->SetProgress(param->value ? *param->value : 0, param->max);
+
+      if (param->cancelHandler && param->cancelHandler()) {
+        writerPush(w, WRITER_ABORT, NULL, 0, 0);
+        return 0;
+      }
+    }
+  }
+
+  writerPush(w, WRITER_CLOSE, NULL, 0, 0);
+  return 1;
+}
+
 static int extractPendingNodes(int pending, FileProcessParam *param) {
   struct archive *archive = open_archive(archive_file);
   if (!archive)
     return 1; // Leave everything to the per-file fallback
 
-  void *buf = memalign(4096, TRANSFER_SIZE);
-  if (!buf) {
-    archive_read_free(archive);
-    return 1;
+  // Prefer the writer thread; fall back to synchronous writes if it can't be set up
+  AsyncWriter *writer = writerStart();
+  void *buf = NULL;
+  if (!writer) {
+    buf = memalign(4096, TRANSFER_SIZE);
+    if (!buf) {
+      archive_read_free(archive);
+      return 1;
+    }
   }
 
   int ret = 1;
@@ -841,13 +1069,23 @@ static int extractPendingNodes(int pending, FileProcessParam *param) {
     if (!node || !node->extract_dst || SCE_S_ISDIR(node->stat.st_mode))
       continue;
 
-    ret = writeArchiveEntry(archive, node->extract_dst, buf, param);
+    if (writer)
+      ret = writeArchiveEntryAsync(archive, node->extract_dst, writer, param);
+    else
+      ret = writeArchiveEntry(archive, node->extract_dst, buf, param);
     free(node->extract_dst);
     node->extract_dst = NULL;
     pending--;
 
     if (ret <= 0)
       break;
+  }
+
+  if (writer) {
+    // A write can still fail after the last block was queued
+    int error = writerFinish(writer);
+    if (error < 0 && ret > 0)
+      ret = error;
   }
 
   free(buf);
