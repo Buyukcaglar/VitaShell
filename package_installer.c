@@ -90,8 +90,22 @@ int promotePsm(const char *path, const char *titleid) {
   return res;
 }
 
+// ScePromoterUtil's promote polls for completion with sceKernelDelayThread(1 s), so every
+// promote waits up to a second longer than the work takes. While promoting, its 1 s waits are
+// shortened; anything else it waits for is left alone. Without the hook it runs as before.
+#define PROMOTER_POLL_US (50 * 1000)
+
+static tai_hook_ref_t promoter_delay_ref;
+
+static int promoter_delay_patched(SceUInt usec) {
+  if (usec == 1000 * 1000)
+    usec = PROMOTER_POLL_US;
+  return TAI_CONTINUE(int, promoter_delay_ref, usec);
+}
+
 int promoteApp(const char *path) {
   int res;
+  SceUID delay_hook = -1;
 
   res = loadScePaf();
   if (res < 0)
@@ -105,7 +119,16 @@ int promoteApp(const char *path) {
   if (res < 0)
     return res;
 
+  // sceKernelDelayThread as imported by ScePromoterUtil only; released again before the
+  // module can be unloaded
+  delay_hook = taiHookFunctionImport(&promoter_delay_ref, "ScePromoterUtil", TAI_ANY_LIBRARY,
+                                     0x4B675D05, promoter_delay_patched);
+
   res = scePromoterUtilityPromotePkgWithRif(path, 1);
+
+  if (delay_hook >= 0)
+    taiHookRelease(delay_hook, promoter_delay_ref);
+
   if (res < 0)
     return res;
 
