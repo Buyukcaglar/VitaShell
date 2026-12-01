@@ -31,6 +31,10 @@ struct archive *archive_fd = NULL;
 static int need_password = 0;
 static char password[128];
 
+// Result of the unsafe-fself check done while listing (archiveOpenForInstall)
+static int unsafe_checked = 0;
+static int unsafe_result = 0;
+
 int checkForUnsafeImports(const Elf32_Ehdr *ehdr, const Elf32_Phdr *phdr, void *buffer);
 char *uncompressBuffer(const Elf32_Ehdr *ehdr, const Elf32_Phdr *phdr, const segment_info *segment,
                        const char *buffer);
@@ -415,89 +419,101 @@ void freeArchiveNodes(ArchiveFileNode *curr) {
   }
 }
 
-int archiveCheckFilesForUnsafeFself() {  
+// Check one entry for an unsafe fself: 0 safe, 1 unsafe, 2 dangerous.
+// Reads the entry's data, so it must run right after archive_read_next_header().
+static int checkEntryForUnsafeFself(struct archive *archive, struct archive_entry *archive_entry) {
+  const struct stat *stat = archive_entry_stat(archive_entry);
+
+  // Read magic
+  uint32_t magic = 0;
+  archive_read_data(archive, &magic, sizeof(uint32_t));
+  
+  // SCE magic
+  if (magic == 0x00454353) {
+    char sce_header[0x84];
+    archive_read_data(archive, sce_header, sizeof(sce_header));
+
+    uint64_t elf1_offset = *(uint64_t *)(sce_header + 0x3C);
+    uint64_t phdr_offset = *(uint64_t *)(sce_header + 0x44);
+    uint64_t section_info_offset = *(uint64_t *)(sce_header + 0x54);
+
+    // jump to ehdr
+    // Until here we have read 0x88 bytes
+    int i;
+    for (i = 0; i < elf1_offset - 0x88; i += sizeof(uint32_t)) {
+      uint32_t dummy = 0;
+      archive_read_data(archive, &dummy, sizeof(uint32_t));
+    }
+
+    // Check imports
+    char *buffer = malloc(stat->st_size);
+    if (buffer) {
+      archive_read_data(archive, buffer, stat->st_size);
+
+      Elf32_Ehdr *ehdr = (Elf32_Ehdr*)buffer;
+      Elf32_Phdr *phdr = (Elf32_Phdr*)(buffer + phdr_offset - elf1_offset);
+      segment_info *info = (segment_info*)(buffer + section_info_offset - elf1_offset);
+
+      // segment is a pointer to the first segment
+      char *segment = buffer + info->offset - elf1_offset;
+
+      // zlib compress magic
+      char *uncompressed_buffer = NULL;
+      if (segment[0] == 0x78) {
+        // uncompressedBuffer will return uncompressed segments
+        uncompressed_buffer = uncompressBuffer(ehdr, phdr, info, segment);
+        if (uncompressed_buffer) {
+          segment = uncompressed_buffer;
+        }
+      }
+
+      int unsafe = checkForUnsafeImports(ehdr, phdr, segment);
+
+      if (uncompressed_buffer)
+        free(uncompressed_buffer);
+      free(buffer);
+
+      if (unsafe) {
+        return unsafe;
+      }
+    }
+
+    // Check authid flag
+    uint64_t authid = *(uint64_t *)(sce_header + 0x7C);
+    if (authid != 0x2F00000000000002) {
+      return 1; // Unsafe
+    }
+  }
+
+  return 0;
+}
+
+int archiveCheckFilesForUnsafeFself() {
+  // Already checked while archiveOpenForInstall() listed the archive
+  if (unsafe_checked)
+    return unsafe_result;
+
   // Open archive file
   struct archive *archive = open_archive(archive_file);
   if (!archive)
     return 0;
-  
+
   // Traverse
   while (1) {
     struct archive_entry *archive_entry;
     int res = archive_read_next_header(archive, &archive_entry);
     if (res == ARCHIVE_EOF)
       break;
-    
+
     if (res != ARCHIVE_OK) {
       archive_read_free(archive);
       return 0;
     }
-    
-    // Get entry information
-    const char *name = archive_entry_pathname(archive_entry);
-    const struct stat *stat = archive_entry_stat(archive_entry);
-        
-    // Read magic
-    uint32_t magic = 0;
-    archive_read_data(archive, &magic, sizeof(uint32_t));
-    
-    // SCE magic
-    if (magic == 0x00454353) {
-      char sce_header[0x84];
-      archive_read_data(archive, sce_header, sizeof(sce_header));
 
-      uint64_t elf1_offset = *(uint64_t *)(sce_header + 0x3C);
-      uint64_t phdr_offset = *(uint64_t *)(sce_header + 0x44);
-      uint64_t section_info_offset = *(uint64_t *)(sce_header + 0x54);
-
-      // jump to ehdr
-      // Until here we have read 0x88 bytes
-      int i;
-      for (i = 0; i < elf1_offset - 0x88; i += sizeof(uint32_t)) {
-        uint32_t dummy = 0;
-        archive_read_data(archive, &dummy, sizeof(uint32_t));
-      }
-
-      // Check imports
-      char *buffer = malloc(stat->st_size);
-      if (buffer) {
-        archive_read_data(archive, buffer, stat->st_size);
-
-        Elf32_Ehdr *ehdr = (Elf32_Ehdr*)buffer;
-        Elf32_Phdr *phdr = (Elf32_Phdr*)(buffer + phdr_offset - elf1_offset);
-        segment_info *info = (segment_info*)(buffer + section_info_offset - elf1_offset);
-
-        // segment is a pointer to the first segment
-        char *segment = buffer + info->offset - elf1_offset;
-
-        // zlib compress magic
-        char *uncompressed_buffer = NULL;
-        if (segment[0] == 0x78) {
-          // uncompressedBuffer will return uncompressed segments
-          uncompressed_buffer = uncompressBuffer(ehdr, phdr, info, segment);
-          if (uncompressed_buffer) {
-            segment = uncompressed_buffer;
-          }
-        }
-
-        int unsafe = checkForUnsafeImports(ehdr, phdr, segment);
-
-        if (uncompressed_buffer)
-          free(uncompressed_buffer);
-        free(buffer);
-
-        if (unsafe) {
-          archive_read_free(archive);
-          return unsafe;
-        }
-      }
-
-      // Check authid flag
-      uint64_t authid = *(uint64_t *)(sce_header + 0x7C);
-      if (authid != 0x2F00000000000002) {
-        archive_read_free(archive);
-        return 1; // Unsafe
-      }
+    int unsafe = checkEntryForUnsafeFself(archive, archive_entry);
+    if (unsafe) {
+      archive_read_free(archive);
+      return unsafe;
     }
   }
 
@@ -1273,7 +1289,22 @@ SceMode convert_stat_mode(mode_t mode) {
   return sce_mode;
 }
 
+static int archiveOpenInternal(const char *file, int check_unsafe);
+
 int archiveOpen(const char *file) {
+  return archiveOpenInternal(file, 0);
+}
+
+// archiveOpen() that also runs the unsafe-fself check in the same pass over the archive,
+// so archiveCheckFilesForUnsafeFself() does not have to read the archive a second time.
+int archiveOpenForInstall(const char *file) {
+  return archiveOpenInternal(file, 1);
+}
+
+static int archiveOpenInternal(const char *file, int check_unsafe) {
+  unsafe_checked = 0;
+  unsafe_result = 0;
+
   // Read magic
   uint32_t magic;
   int read = ReadFile(file, &magic, sizeof(uint32_t));
@@ -1316,6 +1347,13 @@ int archiveOpen(const char *file) {
     
     if (res != ARCHIVE_OK) {
       archive_read_free(archive);
+      if (check_unsafe) {
+        // Reading entry data for the check may be what failed: list the archive the
+        // original way and leave the check to archiveCheckFilesForUnsafeFself()
+        freeArchiveNodes(archive_root);
+        archive_root = NULL;
+        return archiveOpenInternal(file, 0);
+      }
       return -1;
     }
     
@@ -1346,8 +1384,15 @@ int archiveOpen(const char *file) {
     
     // Add node
     addArchiveNode(name, &stat);
+
+    // Unsafe-fself check: stop checking at the first hit, like the separate scan does.
+    // Encrypted entries can't be read without the password; the separate scan reads
+    // magic 0 from them, which is "safe" too.
+    if (check_unsafe && !unsafe_result && !archive_entry_is_encrypted(archive_entry))
+      unsafe_result = checkEntryForUnsafeFself(archive, archive_entry);
   }
 
   archive_read_free(archive);
+  unsafe_checked = check_unsafe;
   return 0;
 }
