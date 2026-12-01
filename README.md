@@ -1,3 +1,29 @@
+# VitaShell (fast VPK install fork)
+
+> **This is a fork of [TheOfficialFloW/VitaShell](https://github.com/TheOfficialFloW/VitaShell) 2.02 with
+> much faster package installs.** Installing a VPK with hundreds or thousands of files went from many
+> minutes to well under a minute on the same card; nothing about what gets installed changes.
+> Everything else is upstream VitaShell. The changes, measurements and tests are described in
+> **[PERFORMANCE.md](PERFORMANCE.md)**; the work lives on the `perf/vpk-install` branch.
+> Part of the [VitaWorks](https://github.com/Buyukcaglar/VitaWorks) project.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/install-time-dark.svg">
+  <img alt="VPK install time: mixed 565.8 s with VitaShell 2.02 vs 33.7 s with this fork; many_small did not finish in 671 s vs 107.8 s" src="docs/install-time-light.svg">
+</picture>
+
+| What changed | Effect |
+|---|---|
+| One-pass archive extraction (instead of re-scanning the zip for every file) | 605-file VPK: 565.8 s → 33.7 s |
+| Writer thread (decompression overlaps card writes) | extract phase up to 21% faster |
+| One-pass extended-permissions check | half the reading before extraction on file-browser installs |
+| 50 ms promote polling (instead of Sony's 1 s) | 0.2–0.8 s less on every install |
+
+For installs with many folders, add the [vwmkdir](https://github.com/Buyukcaglar/vwmkdir) kernel
+plugin (firmware 3.74): it makes exFAT folder creation 12× faster.
+
+---
+
 # VitaShell
 
 VitaShell is an alternative replacement of the PS Vita's LiveArea. It offers you a file manager, package installer, built-in FTP and much more.
