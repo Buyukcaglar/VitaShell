@@ -29,6 +29,16 @@
 
 INCLUDE_EXTERN_RESOURCE(head_bin);
 
+/* Serializes every load/use/unload of ScePromoterUtil in this process (see the promote hook notes). */
+static int promoter_lock = 0;
+static void promoterLock(void) {
+  while (__atomic_exchange_n(&promoter_lock, 1, __ATOMIC_ACQUIRE))
+    sceKernelDelayThread(10 * 1000);
+}
+static void promoterUnlock(void) {
+  __atomic_store_n(&promoter_lock, 0, __ATOMIC_RELEASE);
+}
+
 static int loadScePaf() {
   static uint32_t argp[] = { 0x180000, -1, -1, 1, -1, -1 };
 
@@ -49,7 +59,7 @@ static int unloadScePaf() {
   return sceSysmoduleUnloadModuleInternalWithArg(SCE_SYSMODULE_INTERNAL_PAF, 0, NULL, &opt);
 }
 
-int promotePsm(const char *path, const char *titleid) {
+static int promotePsmLocked(const char *path, const char *titleid) {
   int res;
   
   ScePromoterUtilityImportParams promoteArgs;
@@ -102,12 +112,16 @@ int promotePsm(const char *path, const char *titleid) {
     for this promote): no other module's or process's waits change;
   - it exists only around scePromoterUtilityPromotePkgWithRif() and is released right after,
     whatever the result, before the module can be unloaded; only exact 1 s waits change;
-  - one promote at a time owns it (a concurrent promote runs unhooked);
+  - every ScePromoterUtil load/unload in VitaShell (promotePsm, promoteApp, deleteApp,
+    checkAppExist) runs under promoter_lock, so no other thread can unload the module while
+    the hook is installed (the hook patches the module's import table, so it would affect any
+    promote running at the same time);
   - only on firmware where it was measured (3.74, real version via SceVshBridge, so a spoofed
     version string does not enable it); elsewhere, or if the hook can't be installed, promote
     runs exactly as before;
-  - if releasing the hook ever fails, ScePromoterUtil is left loaded (no unload with a live
-    hook) and hooking stays off until VitaShell restarts.
+  - if releasing the hook ever fails, the hook stays installed and ScePromoterUtil stays
+    loaded until VitaShell exits (it is never unloaded with a live hook); later promotes keep
+    the shortened waits through that hook, and no second hook is installed.
 */
 #define PROMOTER_POLL_US (50 * 1000)
 
@@ -131,7 +145,7 @@ static int promoterHookSupported() {
   return (info.version >> 16) == 0x0374;
 }
 
-int promoteApp(const char *path) {
+static int promoteAppLocked(const char *path) {
   int res;
   SceUID delay_hook = -1;
   int own_hook = 0;
@@ -189,7 +203,7 @@ int promoteApp(const char *path) {
   return res;
 }
 
-int deleteApp(const char *titleid) {
+static int deleteAppLocked(const char *titleid) {
   int res;
 
   sceAppMgrDestroyOtherApp();
@@ -225,7 +239,7 @@ int deleteApp(const char *titleid) {
   return res;
 }
 
-int checkAppExist(const char *titleid) {
+static int checkAppExistLocked(const char *titleid) {
   int res;
   int ret;
 
@@ -283,6 +297,34 @@ static void fpkg_hmac(const uint8_t *data, unsigned int len, uint8_t hmac[16]) {
   sha1_update(&ctx, buf, 64);
   sha1_final(&ctx, sha1);
   memcpy(hmac, sha1, 16);
+}
+
+int promotePsm(const char *path, const char *titleid) {
+  promoterLock();
+  int res = promotePsmLocked(path, titleid);
+  promoterUnlock();
+  return res;
+}
+
+int promoteApp(const char *path) {
+  promoterLock();
+  int res = promoteAppLocked(path);
+  promoterUnlock();
+  return res;
+}
+
+int deleteApp(const char *titleid) {
+  promoterLock();
+  int res = deleteAppLocked(titleid);
+  promoterUnlock();
+  return res;
+}
+
+int checkAppExist(const char *titleid) {
+  promoterLock();
+  int res = checkAppExistLocked(titleid);
+  promoterUnlock();
+  return res;
 }
 
 int makeHeadBin() {

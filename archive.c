@@ -796,21 +796,24 @@ int archiveCheckFilesForUnsafeFself() {
   if (unsafe_checked)
     return unsafe_result;
 
-  // Open archive file
+  // Open archive file. "Can't check" counts as unsafe (1), never as safe.
   struct archive *archive = open_archive(archive_file);
   if (!archive)
-    return 0;
+    return 1;
 
-  // Traverse
-  while (1) {
+  // Traverse. Keep the highest verdict: a 1 (warning) must not hide a later 2 (brick warning),
+  // so only a 2 ends the scan early.
+  int verdict = 0;
+  while (verdict < 2) {
     struct archive_entry *archive_entry;
     int res = archive_read_next_header(archive, &archive_entry);
     if (res == ARCHIVE_EOF)
       break;
 
     if (res != ARCHIVE_OK) {
-      archive_read_free(archive);
-      return 0;
+      if (verdict < 1)
+        verdict = 1;
+      break;
     }
 
     // Encrypted entries can't be read without the password (same as the single pass)
@@ -818,14 +821,12 @@ int archiveCheckFilesForUnsafeFself() {
       continue;
 
     int unsafe = checkEntryForUnsafeFself(archive, archive_entry);
-    if (unsafe) {
-      archive_read_free(archive);
-      return unsafe;
-    }
+    if (unsafe > verdict)
+      verdict = unsafe;
   }
 
   archive_read_free(archive);
-  return 0;
+  return verdict;
 }
 
 int fileListGetArchiveEntries(FileList *list, const char *path, int sort) {
@@ -1776,10 +1777,14 @@ static int archiveOpenInternal(const char *file, int check_unsafe) {
       return res;
     }
 
-    // Unsafe-fself check: stop checking at the first hit, like the separate scan does.
+    // Unsafe-fself check: keep the highest verdict and stop checking only after a 2 (brick warning),
+    // like the separate scan, so an earlier 1 cannot hide a later dangerous module.
     // Encrypted entries can't be read without the password; the separate scan skips them too.
-    if (check_unsafe && !unsafe_result && !archive_entry_is_encrypted(archive_entry))
-      unsafe_result = checkEntryForUnsafeFself(archive, archive_entry);
+    if (check_unsafe && unsafe_result < 2 && !archive_entry_is_encrypted(archive_entry)) {
+      int v = checkEntryForUnsafeFself(archive, archive_entry);
+      if (v > unsafe_result)
+        unsafe_result = v;
+    }
   }
 
   archive_read_free(archive);
