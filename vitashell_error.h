@@ -42,6 +42,10 @@ enum VitaShellErrors {
 
   VITASHELL_ERROR_NAVIGATION = 0xF0050000,
 
+  VITASHELL_ERROR_ARCHIVE_INVALID_PATH  = 0xF0060000, // ".." component or name too long
+  VITASHELL_ERROR_ARCHIVE_PATH_CONFLICT = 0xF0060001, // a name is both a file and a non-empty folder
+  VITASHELL_ERROR_WRITE_NO_PROGRESS     = 0xF0060002, // sceIoWrite() wrote nothing
+
 
 
 

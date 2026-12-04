@@ -435,5 +435,11 @@ char *elf_load_shstrtab(FILE *fp, const Elf32_Ehdr *ehdr, const Elf32_Shdr *shdr
 void elf_print_ehdr(const Elf32_Ehdr *ehdr);
 void elf_print_phdr(const Elf32_Phdr *phdr);
 
+// Unsafe-fself check helpers (bounds-checked; see elf.c)
+int checkForUnsafeImports(const Elf32_Ehdr *ehdr, const Elf32_Phdr *phdr, const void *text,
+                          uint32_t text_size);
+char *uncompressBuffer(const Elf32_Ehdr *ehdr, const Elf32_Phdr *phdr, const segment_info *segment,
+                       const char *buffer, uint32_t buffer_size, uint32_t *out_size);
+
 
 #endif  /* elf.h */

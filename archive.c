@@ -24,6 +24,8 @@
 #include "utils.h"
 #include "elf.h"
 
+#include <ctype.h>
+
 static int is_psarc = 0;
 static char archive_file[MAX_PATH_LENGTH];
 static int archive_path_start = 0;
@@ -34,10 +36,6 @@ static char password[128];
 // Result of the unsafe-fself check done while listing (archiveOpenForInstall)
 static int unsafe_checked = 0;
 static int unsafe_result = 0;
-
-int checkForUnsafeImports(const Elf32_Ehdr *ehdr, const Elf32_Phdr *phdr, void *buffer);
-char *uncompressBuffer(const Elf32_Ehdr *ehdr, const Elf32_Phdr *phdr, const segment_info *segment,
-                       const char *buffer);
 
 void waitpid() {}
 void __archive_create_child() {}
@@ -63,7 +61,12 @@ static int file_open(struct archive *a, void *client_data) {
   
   archive_data->buffer = memalign(4096, TRANSFER_SIZE);
   archive_data->block_size = TRANSFER_SIZE;
-  
+  if (!archive_data->buffer) {
+    sceIoClose(archive_data->fd);
+    archive_data->fd = -1;
+    return ARCHIVE_FATAL;
+  }
+
   return ARCHIVE_OK;
 }
 
@@ -124,16 +127,24 @@ static int file_switch(struct archive *a, void *client_data1, void *client_data2
 
 int append_archive(struct archive *a, const char *filename) {
   struct archive_data *archive_data = malloc(sizeof(struct archive_data));
-  if (archive_data) {
-    archive_data->filename = malloc(strlen(filename) + 1);
-    strcpy(archive_data->filename, filename);
-    if (archive_read_append_callback_data(a, archive_data) != ARCHIVE_OK) {
-      free(archive_data->filename);
-      free(archive_data);
-      return ARCHIVE_FATAL;
-    }
+  if (!archive_data)
+    return ARCHIVE_FATAL;
+
+  archive_data->buffer = NULL;
+  archive_data->fd = -1;
+  archive_data->filename = malloc(strlen(filename) + 1);
+  if (!archive_data->filename) {
+    free(archive_data);
+    return ARCHIVE_FATAL;
   }
-  
+
+  strcpy(archive_data->filename, filename);
+  if (archive_read_append_callback_data(a, archive_data) != ARCHIVE_OK) {
+    free(archive_data->filename);
+    free(archive_data);
+    return ARCHIVE_FATAL;
+  }
+
   return ARCHIVE_OK;
 }
 
@@ -254,6 +265,10 @@ struct archive *open_archive(const char *filename) {
 typedef struct ArchiveFileNode {
   struct ArchiveFileNode *child;
   struct ArchiveFileNode *next;
+  struct ArchiveFileNode *parent;
+  struct ArchiveFileNode *last_child; // Appending a child must not walk the sibling list
+  struct ArchiveFileNode *hnext;      // Name index chain
+  uint32_t hash;                      // Name index hash of (parent, name)
   char *name;
   SceIoStat stat;
   char *extract_dst; // Destination path while a single-pass extraction is pending
@@ -261,27 +276,196 @@ typedef struct ArchiveFileNode {
 
 static ArchiveFileNode *archive_root = NULL;
 
-char *serializePathName(char *name, char **p) {
-  if (!p)
-    return name;
-  
-  if (*p) {
-    **p = '/'; // restore
-    name = *p + 1;
+/*
+  Archive names.
+
+  Every entry name is put in canonical form before it is added to the tree or compared:
+  empty and "." components are dropped ("./a//b" is "a/b", "/a" is "a"), a trailing slash
+  marks a folder, and a ".." component or a name longer than MAX_PATH_LENGTH makes the
+  archive invalid (it could otherwise be extracted outside the destination folder).
+  Names are matched case-insensitively with strcasecmp(); the first spelling seen is kept.
+
+  The tree has one node per name and folder:
+  - a folder entry ("x/") and an entry under it ("x/y") make "x" a folder;
+  - a file entry with the same name as an empty folder entry turns it into that file (in
+    either order) since the folder carries no data; a file and a folder with contents under
+    the same name cannot both be extracted, so the archive is rejected
+    (VITASHELL_ERROR_ARCHIVE_PATH_CONFLICT) instead of silently dropping one of them;
+  - for duplicate file entries the first one wins, both for its data (archiveFileOpen() and
+    the single-pass extraction take the first matching entry) and for its listed size.
+  Folder entries are never opened as files.
+*/
+
+// Name index: a hash table keyed by (parent node, case-folded name), so looking up a name
+// no longer scans every sibling. Wide folders made that quadratic: listing or extracting
+// N files cost N^2/2 string compares. The hash folds with tolower(), which is what
+// strcasecmp() compares with, so names that compare equal always land in the same bucket.
+// The table is bounded and optional: if it can't be allocated or grown, lookups keep
+// working on the sibling lists (slower, same result).
+#ifndef ARCHIVE_NAME_INDEX
+#define ARCHIVE_NAME_INDEX 1
+#endif
+
+#ifndef ARCHIVE_INDEX_ALLOC
+#define ARCHIVE_INDEX_ALLOC(size) malloc(size)
+#endif
+
+#define ARCHIVE_INDEX_MIN_BUCKETS 256
+#define ARCHIVE_INDEX_MAX_BUCKETS (64 * 1024) // 256 KiB of buckets at most
+
+static ArchiveFileNode **index_buckets = NULL;
+static uint32_t index_mask = 0;
+static uint32_t index_count = 0;
+
+static uint32_t hashArchiveName(const ArchiveFileNode *parent, const char *name) {
+  uint32_t h = 2166136261u ^ (uint32_t)(uintptr_t)parent;
+  h *= 16777619u;
+  while (*name) {
+    h ^= (uint32_t)tolower((unsigned char)*name++);
+    h *= 16777619u;
   }
-  
-  *p = strchr(name, '/');
-  if (*p)
-    **p = '\0';
-  
-  return name;
+  return h;
+}
+
+static void indexFree() {
+  free(index_buckets);
+  index_buckets = NULL;
+  index_mask = 0;
+  index_count = 0;
+}
+
+static void indexInit() {
+  indexFree();
+#if ARCHIVE_NAME_INDEX
+  index_buckets = ARCHIVE_INDEX_ALLOC(ARCHIVE_INDEX_MIN_BUCKETS * sizeof(ArchiveFileNode *));
+  if (index_buckets) {
+    memset(index_buckets, 0, ARCHIVE_INDEX_MIN_BUCKETS * sizeof(ArchiveFileNode *));
+    index_mask = ARCHIVE_INDEX_MIN_BUCKETS - 1;
+  }
+#endif
+}
+
+static void indexGrow() {
+  uint32_t buckets = (index_mask + 1) * 2;
+  if (buckets > ARCHIVE_INDEX_MAX_BUCKETS)
+    return;
+
+  ArchiveFileNode **table = ARCHIVE_INDEX_ALLOC(buckets * sizeof(ArchiveFileNode *));
+  if (!table)
+    return; // Keep the current table: longer chains, same results
+
+  memset(table, 0, buckets * sizeof(ArchiveFileNode *));
+
+  uint32_t i;
+  for (i = 0; i <= index_mask; i++) {
+    ArchiveFileNode *node = index_buckets[i];
+    while (node) {
+      ArchiveFileNode *next = node->hnext;
+      uint32_t k = node->hash & (buckets - 1);
+      node->hnext = table[k];
+      table[k] = node;
+      node = next;
+    }
+  }
+
+  free(index_buckets);
+  index_buckets = table;
+  index_mask = buckets - 1;
+}
+
+static ArchiveFileNode *findChildNode(ArchiveFileNode *parent, const char *name) {
+  ArchiveFileNode *curr;
+
+  if (index_buckets) {
+    uint32_t hash = hashArchiveName(parent, name);
+    for (curr = index_buckets[hash & index_mask]; curr; curr = curr->hnext) {
+      if (curr->hash == hash && curr->parent == parent && strcasecmp(curr->name, name) == 0)
+        return curr;
+    }
+    return NULL;
+  }
+
+  for (curr = parent->child; curr; curr = curr->next) {
+    if (strcasecmp(curr->name, name) == 0)
+      return curr;
+  }
+
+  return NULL;
+}
+
+static void appendChildNode(ArchiveFileNode *parent, ArchiveFileNode *node) {
+  node->parent = parent;
+  if (parent->last_child)
+    parent->last_child->next = node;
+  else
+    parent->child = node;
+  parent->last_child = node;
+
+  if (index_buckets) {
+    node->hash = hashArchiveName(parent, node->name);
+    node->hnext = index_buckets[node->hash & index_mask];
+    index_buckets[node->hash & index_mask] = node;
+    index_count++;
+    if (index_count > index_mask + 1)
+      indexGrow();
+  }
+}
+
+// Canonical form of an archive name (see above). out has MAX_PATH_LENGTH bytes.
+// Returns 0, or VITASHELL_ERROR_ARCHIVE_INVALID_PATH.
+static int normalizeArchivePath(const char *in, char *out, int *is_dir) {
+  int len = 0;
+  const char *p = in;
+
+  if (is_dir) {
+    size_t in_len = strlen(in);
+    *is_dir = in_len > 0 && in[in_len - 1] == '/';
+  }
+
+  while (1) {
+    const char *end = strchr(p, '/');
+    size_t n = end ? (size_t)(end - p) : strlen(p);
+
+    if (n == 2 && p[0] == '.' && p[1] == '.')
+      return VITASHELL_ERROR_ARCHIVE_INVALID_PATH;
+
+    if (n > 0 && !(n == 1 && p[0] == '.')) {
+      if (len + (len > 0) + n >= MAX_PATH_LENGTH)
+        return VITASHELL_ERROR_ARCHIVE_INVALID_PATH;
+      if (len > 0)
+        out[len++] = '/';
+      memcpy(out + len, p, n);
+      len += n;
+    }
+
+    if (!end)
+      break;
+    p = end + 1;
+  }
+
+  out[len] = '\0';
+  return 0;
+}
+
+// Path relative to the archive root; "" for the archive itself
+static const char *archiveRelativePath(const char *path) {
+  size_t len = strlen(path);
+  if (len < (size_t)archive_path_start)
+    return "";
+  return path + archive_path_start;
+}
+
+static int archiveEntryIsDir(struct archive_entry *archive_entry) {
+  const char *name = archive_entry_pathname(archive_entry);
+  size_t len = name ? strlen(name) : 0;
+  return archive_entry_filetype(archive_entry) == AE_IFDIR || (len > 0 && name[len - 1] == '/');
 }
 
 ArchiveFileNode *createArchiveNode(const char *name, SceIoStat *stat) {
   ArchiveFileNode *node = malloc(sizeof(ArchiveFileNode));
   if (!node)
     return NULL;
-  
+
   memset(node, 0, sizeof(ArchiveFileNode));
 
   node->name = malloc(strlen(name) + 1);
@@ -289,127 +473,122 @@ ArchiveFileNode *createArchiveNode(const char *name, SceIoStat *stat) {
     free(node);
     return NULL;
   }
-  
+
   strcpy(node->name, name);
-  
-  node->child = NULL;
-  node->next = NULL;
-  
   memcpy(&node->stat, stat, sizeof(SceIoStat));
-  
+
   return node;
-}
-
-ArchiveFileNode *_findArchiveNode(ArchiveFileNode *parent, char *name, ArchiveFileNode **parent_out,
-                                  ArchiveFileNode **prev_out, char **name_out, char **p_out) {
-  char *p = NULL;
-  ArchiveFileNode *prev = NULL;
-
-  // Remove trailing slash
-  removeEndSlash(name);
-  
-  // Serialize path name
-  name = serializePathName(name, &p);
-  
-  // Root
-  if (name[0] == '\0')
-    return parent;
-  
-  // Traverse
-  ArchiveFileNode *curr = parent->child;
-  while (curr) {
-    // Found name
-    if (strcasecmp(curr->name, name) == 0) {
-      // Found node
-      if (!p)
-        return curr;
-      
-      // Is folder
-      if (SCE_S_ISDIR(curr->stat.st_mode)) {
-        // Serialize path name
-        name = serializePathName(name, &p);
-        
-        // Get child entry of this directory
-        parent = curr;
-        curr = curr->child;
-        continue;
-      }
-    }
-    
-    // Get next entry in this directory
-    prev = curr;
-    curr = curr->next;
-  }
-  
-  // Out
-  if (parent_out)
-    *parent_out = parent;
-  if (prev_out)
-    *prev_out = prev;
-  if (name_out)
-    *name_out = name;
-  if (p_out)
-    *p_out = p;
-  
-  return NULL;
 }
 
 ArchiveFileNode *findArchiveNode(const char *path) {
   char name[MAX_PATH_LENGTH];
-  strcpy(name, path);
-  return _findArchiveNode(archive_root, name, NULL, NULL, NULL, NULL);
+
+  if (!archive_root || normalizeArchivePath(path, name, NULL) < 0)
+    return NULL;
+
+  ArchiveFileNode *node = archive_root;
+  char *p = name;
+  if (*p == '\0')
+    return node;
+
+  while (1) {
+    char *slash = strchr(p, '/');
+    if (slash)
+      *slash = '\0';
+
+    node = findChildNode(node, p);
+    if (!node || !slash)
+      return node;
+
+    if (!SCE_S_ISDIR(node->stat.st_mode))
+      return NULL;
+
+    p = slash + 1;
+  }
 }
 
-int addArchiveNodeRecursive(ArchiveFileNode *parent, char *name, SceIoStat *stat) {  
-  char *p = NULL;
-  ArchiveFileNode *prev = NULL;
-  
-  if (!parent)
-    return VITASHELL_ERROR_ILLEGAL_ADDR;
-  
-  ArchiveFileNode *res = _findArchiveNode(parent, name, &parent, &prev, &name, &p);
-  
-  // Already exist
-  if (res) {
-    memcpy(&res->stat, stat, sizeof(SceIoStat));
+// Adds one archive entry to the tree (rules above). Returns 0 or a negative error.
+static int addArchiveEntry(const char *entry_name, SceIoStat *stat, int is_dir) {
+  char name[MAX_PATH_LENGTH];
+  int has_end_slash = 0;
+
+  if (!entry_name)
+    return VITASHELL_ERROR_ARCHIVE_INVALID_PATH;
+
+  int res = normalizeArchivePath(entry_name, name, &has_end_slash);
+  if (res < 0)
+    return res;
+
+  is_dir = is_dir || has_end_slash;
+
+  // "./" or "/": the root itself
+  if (name[0] == '\0')
     return 0;
-  }
-  
-  // Create new node
+
   SceIoStat node_stat;
   memcpy(&node_stat, stat, sizeof(SceIoStat));
-  node_stat.st_mode = SCE_S_IFDIR;
-  node_stat.st_size = 0;
-  
-  ArchiveFileNode *node = createArchiveNode(name, p ? &node_stat : stat);  
-  if (!parent->child) { // First child
-    parent->child = node;
-  } else {              // Neighbour
-    prev->next = node;
-  }
-  
-  // Recursion
-  if (p)
-    addArchiveNodeRecursive(node, p + 1, stat);
-  
-  return 0;
-}
 
-void addArchiveNode(const char *path, SceIoStat *stat) {  
-  char name[MAX_PATH_LENGTH];
-  strcpy(name, path);
-  addArchiveNodeRecursive(archive_root, name, stat);
+  ArchiveFileNode *parent = archive_root;
+  char *p = name;
+
+  while (1) {
+    char *slash = strchr(p, '/');
+    if (slash)
+      *slash = '\0';
+
+    ArchiveFileNode *node = findChildNode(parent, p);
+
+    // Parent folder of the entry
+    if (slash) {
+      if (!node) {
+        node_stat.st_mode = SCE_S_IFDIR;
+        node_stat.st_size = 0;
+        node = createArchiveNode(p, &node_stat);
+        if (!node)
+          return VITASHELL_ERROR_NO_MEMORY;
+        appendChildNode(parent, node);
+      } else if (!SCE_S_ISDIR(node->stat.st_mode)) {
+        return VITASHELL_ERROR_ARCHIVE_PATH_CONFLICT; // "x" is a file, but "x/..." follows
+      }
+
+      parent = node;
+      p = slash + 1;
+      continue;
+    }
+
+    // The entry itself
+    memcpy(&node_stat, stat, sizeof(SceIoStat));
+    node_stat.st_mode = is_dir ? SCE_S_IFDIR : SCE_S_IFREG;
+    if (is_dir)
+      node_stat.st_size = 0;
+
+    if (!node) {
+      node = createArchiveNode(p, &node_stat);
+      if (!node)
+        return VITASHELL_ERROR_NO_MEMORY;
+      appendChildNode(parent, node);
+    } else if (SCE_S_ISDIR(node->stat.st_mode)) {
+      if (is_dir) {
+        memcpy(&node->stat, &node_stat, sizeof(SceIoStat)); // Explicit entry for a known folder
+      } else if (node->child) {
+        return VITASHELL_ERROR_ARCHIVE_PATH_CONFLICT; // File "x" and a folder "x/" with contents
+      } else {
+        memcpy(&node->stat, &node_stat, sizeof(SceIoStat)); // Empty folder entry: the file wins
+      }
+    }
+    // Otherwise a file of that name exists already: a folder entry carries no data and a
+    // later file entry is never extracted (the first one wins), so the first stat stays.
+
+    return 0;
+  }
 }
 
 void freeArchiveNodes(ArchiveFileNode *curr) {
   // Traverse
   while (curr) {
-    // Enter directory
-    if (SCE_S_ISDIR(curr->stat.st_mode)) {
-      // Traverse child entry of this directory
-      freeArchiveNodes(curr->child);
-    }
-    
+    // Children (only folders have any)
+    freeArchiveNodes(curr->child);
+
     // Get next entry in this directory
     ArchiveFileNode *next = curr->next;
     free(curr->extract_dst);
@@ -419,71 +598,195 @@ void freeArchiveNodes(ArchiveFileNode *curr) {
   }
 }
 
-// Check one entry for an unsafe fself: 0 safe, 1 unsafe, 2 dangerous.
+/*
+  Unsafe-fself check: 0 safe, 1 unsafe, 2 dangerous.
+
+  An entry that starts with the SCE magic is parsed as a fself: the ELF header, program
+  headers and segment infos at the offsets in its SCE header, then the imports of the segment
+  that holds the module info (decompressed first if it is zlib-compressed). Dangerous imports
+  (SceVshBridge _vshIoMount/vshIoUmount) give 2; ScePromoterUtil or SceShellSvc imports give
+  1; then any authid other than the safe homebrew one gives 1.
+  Every offset and length is checked against the entry: a fself that is truncated, can't be
+  read, decompressed or parsed, or doesn't fit in memory is reported as unsafe (1), so the
+  warning is shown instead of the file passing as safe; so is any entry whose data can't be
+  read at all. Entries shorter than the magic are not fselfs (0). Encrypted entries are
+  skipped by both the single-pass and the separate scan (no password at this point).
+*/
+#define FSELF_SAFE_AUTHID 0x2F00000000000002ULL
+#define FSELF_MAX_SEGMENTS 32
+
+static uint64_t readLe64(const uint8_t *p) {
+  uint64_t v;
+  memcpy(&v, p, sizeof(v)); // Unaligned: no direct 64-bit load
+  return v;
+}
+
+// Reads up to size bytes of the current entry. Returns the number read (less only at the
+// end of the entry) or a negative libarchive error.
+static int64_t readEntryData(struct archive *archive, void *buf, uint64_t size) {
+  uint64_t done = 0;
+  while (done < size) {
+    uint64_t chunk = size - done;
+    if (chunk > 0x10000000)
+      chunk = 0x10000000;
+    ssize_t read = archive_read_data(archive, (char *)buf + done, (size_t)chunk);
+    if (read < 0)
+      return read;
+    if (read == 0)
+      break;
+    done += (uint64_t)read;
+  }
+  return (int64_t)done;
+}
+
+static int skipEntryData(struct archive *archive, uint64_t size) {
+  char tmp[256];
+  while (size > 0) {
+    uint64_t chunk = size < sizeof(tmp) ? size : sizeof(tmp);
+    if (readEntryData(archive, tmp, chunk) != (int64_t)chunk)
+      return -1;
+    size -= chunk;
+  }
+  return 0;
+}
+
+// Imports verdict for the ELF part of a fself (data = the entry from elf_offset on).
+// Returns 0, 1 or 2; 1 for anything malformed.
+static int checkFselfImports(const char *data, uint32_t size, uint64_t elf_offset,
+                             uint64_t phdr_offset, uint64_t section_info_offset) {
+  Elf32_Ehdr ehdr;
+  if (size < sizeof(Elf32_Ehdr))
+    return 1;
+  memcpy(&ehdr, data, sizeof(Elf32_Ehdr));
+
+  if (ehdr.e_ident[EI_MAG0] != ELFMAG0 || ehdr.e_ident[EI_MAG1] != ELFMAG1 ||
+      ehdr.e_ident[EI_MAG2] != ELFMAG2 || ehdr.e_ident[EI_MAG3] != ELFMAG3)
+    return 1;
+
+  uint32_t phnum = ehdr.e_phnum;
+  if (phnum == 0 || phnum > FSELF_MAX_SEGMENTS)
+    return 1;
+
+  uint64_t phdr_pos = phdr_offset - elf_offset;
+  uint64_t info_pos = section_info_offset - elf_offset;
+  if (phdr_pos > size || (uint64_t)phnum * sizeof(Elf32_Phdr) > size - phdr_pos)
+    return 1;
+  if (info_pos > size || (uint64_t)phnum * sizeof(segment_info) > size - info_pos)
+    return 1;
+
+  // Aligned copies: the tables can be at any offset in the entry
+  Elf32_Phdr phdr[FSELF_MAX_SEGMENTS];
+  segment_info info[FSELF_MAX_SEGMENTS];
+  memcpy(phdr, data + phdr_pos, phnum * sizeof(Elf32_Phdr));
+  memcpy(info, data + info_pos, phnum * sizeof(segment_info));
+
+  uint32_t seg_index = ehdr.e_entry >> 30;
+  if (seg_index >= phnum)
+    return 1;
+
+  // First segment's data in the entry
+  if (info[0].offset < elf_offset || info[0].offset - elf_offset >= size)
+    return 1;
+  const char *segments = data + (info[0].offset - elf_offset);
+  uint32_t segments_size = size - (uint32_t)(info[0].offset - elf_offset);
+
+  const char *text = NULL;
+  uint32_t text_size = 0;
+  char *uncompressed = NULL;
+  uint32_t uncompressed_size = 0;
+
+  // zlib compress magic
+  if (segments[0] == 0x78) {
+    uncompressed = uncompressBuffer(&ehdr, phdr, info, segments, segments_size, &uncompressed_size);
+    if (!uncompressed && info[0].compression == 2)
+      return 1; // Declared compressed, but doesn't decompress
+  }
+
+  if (uncompressed) {
+    // Segments are stored one after the other
+    uint64_t pos = 0;
+    uint32_t i;
+    for (i = 0; i < seg_index; i++)
+      pos += phdr[i].p_filesz;
+    if (pos > uncompressed_size || phdr[seg_index].p_filesz > uncompressed_size - pos) {
+      free(uncompressed);
+      return 1;
+    }
+    text = uncompressed + pos;
+    text_size = phdr[seg_index].p_filesz;
+  } else {
+    if (info[seg_index].offset < elf_offset || info[seg_index].offset - elf_offset >= size)
+      return 1;
+    uint64_t pos = info[seg_index].offset - elf_offset;
+    text = data + pos;
+    text_size = phdr[seg_index].p_filesz;
+    if (text_size > size - pos)
+      return 1;
+  }
+
+  int res = checkForUnsafeImports(&ehdr, phdr, text, text_size);
+  free(uncompressed);
+
+  if (res < 0)
+    return 1; // Malformed
+  return res;
+}
+
 // Reads the entry's data, so it must run right after archive_read_next_header().
 static int checkEntryForUnsafeFself(struct archive *archive, struct archive_entry *archive_entry) {
-  const struct stat *stat = archive_entry_stat(archive_entry);
-
   // Read magic
   uint32_t magic = 0;
-  archive_read_data(archive, &magic, sizeof(uint32_t));
-  
+  int64_t read = readEntryData(archive, &magic, sizeof(uint32_t));
+  if (read < 0)
+    return 1; // Unreadable: can't tell
+  if (read != sizeof(uint32_t))
+    return 0; // Too short to be a fself
+
   // SCE magic
-  if (magic == 0x00454353) {
-    char sce_header[0x84];
-    archive_read_data(archive, sce_header, sizeof(sce_header));
+  if (magic != 0x00454353)
+    return 0;
 
-    uint64_t elf1_offset = *(uint64_t *)(sce_header + 0x3C);
-    uint64_t phdr_offset = *(uint64_t *)(sce_header + 0x44);
-    uint64_t section_info_offset = *(uint64_t *)(sce_header + 0x54);
+  uint8_t sce_header[0x84];
+  if (readEntryData(archive, sce_header, sizeof(sce_header)) != sizeof(sce_header))
+    return 1;
 
-    // jump to ehdr
-    // Until here we have read 0x88 bytes
-    int i;
-    for (i = 0; i < elf1_offset - 0x88; i += sizeof(uint32_t)) {
-      uint32_t dummy = 0;
-      archive_read_data(archive, &dummy, sizeof(uint32_t));
-    }
+  // Offsets in the file; until here we have read 0x88 bytes
+  uint64_t elf1_offset = readLe64(sce_header + 0x3C);
+  uint64_t phdr_offset = readLe64(sce_header + 0x44);
+  uint64_t section_info_offset = readLe64(sce_header + 0x54);
+  uint64_t authid = readLe64(sce_header + 0x7C);
 
-    // Check imports
-    char *buffer = malloc(stat->st_size);
-    if (buffer) {
-      archive_read_data(archive, buffer, stat->st_size);
+  if (!archive_entry_size_is_set(archive_entry) || archive_entry_size(archive_entry) < 0)
+    return 1;
+  uint64_t size = (uint64_t)archive_entry_size(archive_entry);
 
-      Elf32_Ehdr *ehdr = (Elf32_Ehdr*)buffer;
-      Elf32_Phdr *phdr = (Elf32_Phdr*)(buffer + phdr_offset - elf1_offset);
-      segment_info *info = (segment_info*)(buffer + section_info_offset - elf1_offset);
+  if (elf1_offset < 0x88 || elf1_offset >= size ||
+      phdr_offset < elf1_offset || phdr_offset >= size ||
+      section_info_offset < elf1_offset || section_info_offset >= size ||
+      size - elf1_offset > 0x7FFFFFFF)
+    return 1;
 
-      // segment is a pointer to the first segment
-      char *segment = buffer + info->offset - elf1_offset;
+  // jump to ehdr
+  if (skipEntryData(archive, elf1_offset - 0x88) < 0)
+    return 1;
 
-      // zlib compress magic
-      char *uncompressed_buffer = NULL;
-      if (segment[0] == 0x78) {
-        // uncompressedBuffer will return uncompressed segments
-        uncompressed_buffer = uncompressBuffer(ehdr, phdr, info, segment);
-        if (uncompressed_buffer) {
-          segment = uncompressed_buffer;
-        }
-      }
+  // Check imports
+  uint32_t data_size = (uint32_t)(size - elf1_offset);
+  char *buffer = malloc(data_size);
+  if (!buffer)
+    return 1; // Can't check it
 
-      int unsafe = checkForUnsafeImports(ehdr, phdr, segment);
+  int unsafe = 1;
+  if (readEntryData(archive, buffer, data_size) == (int64_t)data_size)
+    unsafe = checkFselfImports(buffer, data_size, elf1_offset, phdr_offset, section_info_offset);
+  free(buffer);
 
-      if (uncompressed_buffer)
-        free(uncompressed_buffer);
-      free(buffer);
+  if (unsafe)
+    return unsafe;
 
-      if (unsafe) {
-        return unsafe;
-      }
-    }
-
-    // Check authid flag
-    uint64_t authid = *(uint64_t *)(sce_header + 0x7C);
-    if (authid != 0x2F00000000000002) {
-      return 1; // Unsafe
-    }
-  }
+  // Check authid flag
+  if (authid != FSELF_SAFE_AUTHID)
+    return 1; // Unsafe
 
   return 0;
 }
@@ -509,6 +812,10 @@ int archiveCheckFilesForUnsafeFself() {
       archive_read_free(archive);
       return 0;
     }
+
+    // Encrypted entries can't be read without the password (same as the single pass)
+    if (archive_entry_is_encrypted(archive_entry))
+      continue;
 
     int unsafe = checkEntryForUnsafeFself(archive, archive_entry);
     if (unsafe) {
@@ -542,7 +849,7 @@ int fileListGetArchiveEntries(FileList *list, const char *path, int sort) {
   }
   
   // Traverse
-  ArchiveFileNode *curr = findArchiveNode(path + archive_path_start);
+  ArchiveFileNode *curr = findArchiveNode(archiveRelativePath(path));
   if (curr)
     curr = curr->child;
   while (curr) {
@@ -646,18 +953,41 @@ int getArchivePathInfo(const char *path, uint64_t *size, uint32_t *folders,
   return 1;
 }
 
+// sceIoWrite() may write less than it was given: write the rest too. A write that makes no
+// progress fails instead of being retried forever.
+static int writeFully(SceUID fd, const void *buf, int size) {
+  const char *p = buf;
+
+  while (size > 0) {
+    int written = sceIoWrite(fd, p, size);
+    if (written < 0)
+      return written;
+    if (written == 0 || written > size)
+      return VITASHELL_ERROR_WRITE_NO_PROGRESS;
+    p += written;
+    size -= written;
+  }
+
+  return 0;
+}
+
 int extractArchiveFile(const char *src_path, const char *dst_path, FileProcessParam *param) {
   SceUID fdsrc = archiveFileOpen(src_path, SCE_O_RDONLY, 0);
   if (fdsrc < 0)
     return fdsrc;
 
-  SceUID fddst = sceIoOpen(dst_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
-  if (fddst < 0) {
-    psarcFileClose(fdsrc);
-    return fddst;
+  void *buf = memalign(4096, TRANSFER_SIZE);
+  if (!buf) {
+    archiveFileClose(fdsrc);
+    return VITASHELL_ERROR_NO_MEMORY;
   }
 
-  void *buf = memalign(4096, TRANSFER_SIZE);
+  SceUID fddst = sceIoOpen(dst_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+  if (fddst < 0) {
+    free(buf);
+    archiveFileClose(fdsrc);
+    return fddst;
+  }
 
   while (1) {
     int read = archiveFileRead(fdsrc, buf, TRANSFER_SIZE);
@@ -676,9 +1006,9 @@ int extractArchiveFile(const char *src_path, const char *dst_path, FileProcessPa
     if (read == 0)
       break;
 
-    int written = sceIoWrite(fddst, buf, read);
+    int res = writeFully(fddst, buf, read);
 
-    if (written < 0) {
+    if (res < 0) {
       free(buf);
 
       sceIoClose(fddst);
@@ -686,7 +1016,7 @@ int extractArchiveFile(const char *src_path, const char *dst_path, FileProcessPa
 
       sceIoRemove(dst_path);
 
-      return written;
+      return res;
     }
 
     if (param) {
@@ -710,9 +1040,14 @@ int extractArchiveFile(const char *src_path, const char *dst_path, FileProcessPa
   }
 
   free(buf);
-
-  sceIoClose(fddst);
   archiveFileClose(fdsrc);
+
+  // A failed close can lose buffered data: don't keep the file
+  int res = sceIoClose(fddst);
+  if (res < 0) {
+    sceIoRemove(dst_path);
+    return res;
+  }
 
   return 1;
 }
@@ -728,9 +1063,11 @@ int extractArchiveFile(const char *src_path, const char *dst_path, FileProcessPa
   archive (the "140 KB/s" installs).
 
   Now: create the directory tree and mark every file node with its destination path,
-  then open the archive once and stream all entries in archive order. Any marked
-  file the pass did not reach falls back to the old per-file path, so the result is
-  the same as before for unusual archives.
+  then open the archive once and stream all entries in archive order. An entry is written
+  to a node only if it is the entry archiveFileOpen() would pick for that node: the first
+  file (not folder) entry whose canonical name matches. Any marked file the pass did not
+  reach falls back to the old per-file path, so the result is the same as before for
+  unusual archives.
 */
 static void clearExtractNodes(ArchiveFileNode *dir) {
   ArchiveFileNode *curr;
@@ -766,7 +1103,7 @@ static int prepareExtractNodes(ArchiveFileNode *dir, const char *dst_path, FileP
     int is_dir = SCE_S_ISDIR(curr->stat.st_mode);
     char *new_dst_path = malloc(strlen(dst_path) + strlen(curr->name) + 2);
     if (!new_dst_path)
-      return VITASHELL_ERROR_ILLEGAL_ADDR;
+      return VITASHELL_ERROR_NO_MEMORY;
     sprintf(new_dst_path, "%s%s%s", dst_path, curr->name, is_dir ? "/" : "");
 
     if (is_dir) {
@@ -802,12 +1139,12 @@ static int writeArchiveEntry(struct archive *archive, const char *dst_path, void
     if (read == 0)
       break;
 
-    int written = sceIoWrite(fddst, buf, read);
+    int res = writeFully(fddst, buf, read);
 
-    if (written < 0) {
+    if (res < 0) {
       sceIoClose(fddst);
       sceIoRemove(dst_path);
-      return written;
+      return res;
     }
 
     if (param) {
@@ -825,7 +1162,12 @@ static int writeArchiveEntry(struct archive *archive, const char *dst_path, void
     }
   }
 
-  sceIoClose(fddst);
+  int res = sceIoClose(fddst);
+  if (res < 0) {
+    sceIoRemove(dst_path);
+    return res;
+  }
+
   return 1;
 }
 
@@ -840,6 +1182,12 @@ static int writeArchiveEntry(struct archive *archive, const char *dst_path, void
 
   Buffers are handed out round-robin and released by the writer in the same FIFO
   order, so the next buffer in rotation is always the oldest one in flight.
+
+  Errors: the writer records the first open/write/close error; the extracting thread polls
+  it between blocks, stops, and the error is returned once the queue is drained. A file
+  whose open, write or close failed, or that was aborted, is removed, so no incomplete
+  file is left looking complete. Every OPEN is followed by a CLOSE or ABORT, and EXIT
+  is always queued, so the writer never waits on a producer that has given up.
 */
 #define WRITER_BUFFERS  4
 #define WRITER_COMMANDS 64
@@ -847,7 +1195,7 @@ static int writeArchiveEntry(struct archive *archive, const char *dst_path, void
 enum {
   WRITER_OPEN,   // path: file to create (writer frees it)
   WRITER_WRITE,  // buf/len: write and release the buffer (len 0: only release)
-  WRITER_CLOSE,  // close the current file (removed if one of its writes failed)
+  WRITER_CLOSE,  // close the current file (removed if its open, a write or the close failed)
   WRITER_ABORT,  // close and remove the current file (cancel / read error)
   WRITER_EXIT,
 };
@@ -869,8 +1217,19 @@ typedef struct {
   int cmd_tail; // next slot the writer takes
   void *bufs[WRITER_BUFFERS];
   int buf_next;
-  volatile int error; // first error the writer hit, 0 if none
+  int error; // first error the writer hit, 0 if none: only through writerGetError/SetError
 } AsyncWriter;
+
+// The writer thread sets the error while the producer polls it, so both use atomic
+// accesses; the first error wins. (GCC builtins: ldrex/strex on the Vita's ARMv7.)
+static int writerGetError(AsyncWriter *w) {
+  return __atomic_load_n(&w->error, __ATOMIC_ACQUIRE);
+}
+
+static void writerSetError(AsyncWriter *w, int error) {
+  int none = 0;
+  __atomic_compare_exchange_n(&w->error, &none, error, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 
 static int writer_thread(SceSize args, void *argp) {
   AsyncWriter *w = *(AsyncWriter **)argp;
@@ -892,18 +1251,20 @@ static int writer_thread(SceSize args, void *argp) {
         path = cmd.path;
         file_failed = 0;
         // After an error nothing new is created; the producer is about to stop
-        if (w->error == 0) {
+        if (writerGetError(w) == 0) {
           fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
-          if (fd < 0)
-            w->error = fd;
+          if (fd < 0) {
+            writerSetError(w, fd);
+            fd = -1;
+          }
         }
         break;
 
       case WRITER_WRITE:
-        if (fd >= 0 && cmd.len > 0 && w->error == 0) {
-          int written = sceIoWrite(fd, w->bufs[cmd.buf], cmd.len);
-          if (written < 0) {
-            w->error = written;
+        if (fd >= 0 && cmd.len > 0 && !file_failed) {
+          int res = writeFully(fd, w->bufs[cmd.buf], cmd.len);
+          if (res < 0) {
+            writerSetError(w, res);
             file_failed = 1;
           }
         }
@@ -913,8 +1274,12 @@ static int writer_thread(SceSize args, void *argp) {
       case WRITER_CLOSE:
       case WRITER_ABORT:
         if (fd >= 0) {
-          sceIoClose(fd);
+          int res = sceIoClose(fd);
           fd = -1;
+          if (res < 0 && !file_failed && cmd.type == WRITER_CLOSE) {
+            writerSetError(w, res);
+            file_failed = 1;
+          }
           if (cmd.type == WRITER_ABORT || file_failed)
             sceIoRemove(path);
         }
@@ -924,8 +1289,12 @@ static int writer_thread(SceSize args, void *argp) {
     }
   }
 
-  if (fd >= 0)
+  // Not reached with a well-behaved producer: a file still open here is incomplete
+  if (fd >= 0) {
     sceIoClose(fd);
+    sceIoRemove(path);
+    writerSetError(w, VITASHELL_ERROR_INTERNAL);
+  }
   free(path);
 
   return sceKernelExitDeleteThread(0);
@@ -999,7 +1368,7 @@ static AsyncWriter *writerStart() {
 static int writerFinish(AsyncWriter *w) {
   writerPush(w, WRITER_EXIT, NULL, 0, 0);
   sceKernelWaitThreadEnd(w->thid, NULL, NULL);
-  int error = w->error;
+  int error = writerGetError(w);
   writerFree(w);
   return error;
 }
@@ -1008,16 +1377,17 @@ static int writeArchiveEntryAsync(struct archive *archive, const char *dst_path,
                                   FileProcessParam *param) {
   char *path = malloc(strlen(dst_path) + 1);
   if (!path)
-    return VITASHELL_ERROR_ILLEGAL_ADDR;
+    return VITASHELL_ERROR_NO_MEMORY;
   strcpy(path, dst_path);
 
   writerPush(w, WRITER_OPEN, path, 0, 0);
 
   while (1) {
-    // Open or write failed in the writer (it removes the file itself)
-    if (w->error) {
+    // Open, write or close failed in the writer (it removes the file itself)
+    int error = writerGetError(w);
+    if (error) {
       writerPush(w, WRITER_CLOSE, NULL, 0, 0);
-      return w->error;
+      return error;
     }
 
     int idx = writerGetBuffer(w);
@@ -1076,8 +1446,9 @@ static int extractPendingNodes(int pending, FileProcessParam *param) {
     if (res != ARCHIVE_OK)
       break; // EOF or unreadable header: the fallback handles what is left
 
+    // Folder entries have no data, even if a file of the same name exists
     const char *name = archive_entry_pathname(archive_entry);
-    if (!name || strlen(name) >= MAX_PATH_LENGTH)
+    if (!name || archiveEntryIsDir(archive_entry))
       continue;
 
     // Same lookup that archiveFileOpen() matched against; the first entry of a name wins
@@ -1098,7 +1469,7 @@ static int extractPendingNodes(int pending, FileProcessParam *param) {
   }
 
   if (writer) {
-    // A write can still fail after the last block was queued
+    // A write or close can still fail after the last block was queued
     int error = writerFinish(writer);
     if (error < 0 && ret > 0)
       ret = error;
@@ -1119,7 +1490,7 @@ static int extractRemainingNodes(ArchiveFileNode *dir, const char *src_path, Fil
 
     char *new_src_path = malloc(strlen(src_path) + strlen(curr->name) + 2);
     if (!new_src_path)
-      return VITASHELL_ERROR_ILLEGAL_ADDR;
+      return VITASHELL_ERROR_NO_MEMORY;
     sprintf(new_src_path, "%s%s%s", src_path, curr->name, is_dir ? "/" : "");
 
     int ret;
@@ -1144,7 +1515,7 @@ int extractArchivePath(const char *src_path, const char *dst_path, FileProcessPa
   if (is_psarc)
     return extractPsarcPath(src_path, dst_path, param);
 
-  ArchiveFileNode *node = findArchiveNode(src_path + archive_path_start);
+  ArchiveFileNode *node = findArchiveNode(archiveRelativePath(src_path));
   if (!node)
     return VITASHELL_ERROR_ILLEGAL_ADDR;
 
@@ -1178,7 +1549,7 @@ int archiveFileGetstat(const char *file, SceIoStat *stat) {
   if (is_psarc)
     return psarcFileGetstat(file, stat);
     
-  ArchiveFileNode *node = findArchiveNode(file + archive_path_start);
+  ArchiveFileNode *node = findArchiveNode(archiveRelativePath(file));
   if (!node)
     return VITASHELL_ERROR_ILLEGAL_ADDR;
   
@@ -1196,6 +1567,12 @@ int archiveFileOpen(const char *file, int flags, SceMode mode) {
   if (archive_fd)
     return -1;
 
+  // Canonical names on both sides; folder entries are never opened as files
+  char wanted[MAX_PATH_LENGTH];
+  char name[MAX_PATH_LENGTH];
+  if (normalizeArchivePath(archiveRelativePath(file), wanted, NULL) < 0)
+    return -1;
+
   // Open archive file
   archive_fd = open_archive(archive_file);
   if (!archive_fd)
@@ -1207,15 +1584,17 @@ int archiveFileOpen(const char *file, int flags, SceMode mode) {
     int res = archive_read_next_header(archive_fd, &archive_entry);
     if (res == ARCHIVE_EOF)
       break;
-    
+
     if (res != ARCHIVE_OK) {
       archive_read_free(archive_fd);
+      archive_fd = NULL;
       return -1;
     }
-    
-    // Compare pathname
-    const char *name = archive_entry_pathname(archive_entry);
-    if (strcasecmp(name, file + archive_path_start) == 0) {
+
+    // Compare pathname: the first file entry of a name wins
+    const char *entry_name = archive_entry_pathname(archive_entry);
+    if (entry_name && !archiveEntryIsDir(archive_entry) &&
+        normalizeArchivePath(entry_name, name, NULL) == 0 && strcasecmp(name, wanted) == 0) {
       return ARCHIVE_FD;
     }
   }
@@ -1277,6 +1656,8 @@ int archiveClose() {
     return psarcClose();
   
   freeArchiveNodes(archive_root);
+  archive_root = NULL;
+  indexFree();
   return 0;
 }
 
@@ -1337,6 +1718,11 @@ static int archiveOpenInternal(const char *file, int check_unsafe) {
   memset(&root_stat, 0, sizeof(SceIoStat));
   root_stat.st_mode = SCE_S_IFDIR;
   archive_root = createArchiveNode("/", &root_stat);
+  if (!archive_root) {
+    archive_read_free(archive);
+    return VITASHELL_ERROR_NO_MEMORY;
+  }
+  indexInit();
   
   // Traverse
   while (1) {
@@ -1350,10 +1736,10 @@ static int archiveOpenInternal(const char *file, int check_unsafe) {
       if (check_unsafe) {
         // Reading entry data for the check may be what failed: list the archive the
         // original way and leave the check to archiveCheckFilesForUnsafeFself()
-        freeArchiveNodes(archive_root);
-        archive_root = NULL;
+        archiveClose();
         return archiveOpenInternal(file, 0);
       }
+      archiveClose();
       return -1;
     }
     
@@ -1382,12 +1768,16 @@ static int archiveOpenInternal(const char *file, int check_unsafe) {
     sceRtcSetTime_t(&time, archive_entry_atime(archive_entry));
     convertLocalTimeToUtc(&stat.st_atime, &time);  
     
-    // Add node
-    addArchiveNode(name, &stat);
+    // Add node: names that can't be extracted safely make the archive invalid
+    res = addArchiveEntry(name, &stat, archiveEntryIsDir(archive_entry));
+    if (res < 0) {
+      archive_read_free(archive);
+      archiveClose();
+      return res;
+    }
 
     // Unsafe-fself check: stop checking at the first hit, like the separate scan does.
-    // Encrypted entries can't be read without the password; the separate scan reads
-    // magic 0 from them, which is "safe" too.
+    // Encrypted entries can't be read without the password; the separate scan skips them too.
     if (check_unsafe && !unsafe_result && !archive_entry_is_encrypted(archive_entry))
       unsafe_result = checkEntryForUnsafeFself(archive, archive_entry);
   }
