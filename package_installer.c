@@ -90,12 +90,30 @@ int promotePsm(const char *path, const char *titleid) {
   return res;
 }
 
-// ScePromoterUtil's promote polls for completion with sceKernelDelayThread(1 s), so every
-// promote waits up to a second longer than the work takes. While promoting, its 1 s waits are
-// shortened; anything else it waits for is left alone. Without the hook it runs as before.
+/*
+  Promote polling hook.
+
+  ScePromoterUtil's promote polls for completion with sceKernelDelayThread(1 s), so every
+  promote waits up to a second longer than the work takes. While promoting, its 1 s waits are
+  shortened to 50 ms; anything else it waits for is left alone.
+
+  Scope and lifetime:
+  - it is an import hook in ScePromoterUtil only (VitaShell's own copy of the module, loaded
+    for this promote): no other module's or process's waits change;
+  - it exists only around scePromoterUtilityPromotePkgWithRif() and is released right after,
+    whatever the result, before the module can be unloaded; only exact 1 s waits change;
+  - one promote at a time owns it (a concurrent promote runs unhooked);
+  - only on firmware where it was measured (3.74, real version via SceVshBridge, so a spoofed
+    version string does not enable it); elsewhere, or if the hook can't be installed, promote
+    runs exactly as before;
+  - if releasing the hook ever fails, ScePromoterUtil is left loaded (no unload with a live
+    hook) and hooking stays off until VitaShell restarts.
+*/
 #define PROMOTER_POLL_US (50 * 1000)
 
 static tai_hook_ref_t promoter_delay_ref;
+static int promoter_hook_busy = 0;
+static int promoter_hook_stuck = 0;
 
 static int promoter_delay_patched(SceUInt usec) {
   if (usec == 1000 * 1000)
@@ -103,9 +121,20 @@ static int promoter_delay_patched(SceUInt usec) {
   return TAI_CONTINUE(int, promoter_delay_ref, usec);
 }
 
+// Firmware on which the shortened polling was validated (major.minor, BCD)
+static int promoterHookSupported() {
+  SceKernelFwInfo info;
+  memset(&info, 0, sizeof(info));
+  info.size = sizeof(info);
+  if (_vshSblGetSystemSwVersion(&info) < 0)
+    return 0;
+  return (info.version >> 16) == 0x0374;
+}
+
 int promoteApp(const char *path) {
   int res;
   SceUID delay_hook = -1;
+  int own_hook = 0;
 
   res = loadScePaf();
   if (res < 0)
@@ -121,15 +150,28 @@ int promoteApp(const char *path) {
 
   // sceKernelDelayThread as imported by ScePromoterUtil only; released again before the
   // module can be unloaded
-  delay_hook = taiHookFunctionImport(&promoter_delay_ref, "ScePromoterUtil", TAI_ANY_LIBRARY,
-                                     0x4B675D05, promoter_delay_patched);
+  if (!promoter_hook_stuck && promoterHookSupported() &&
+      __atomic_exchange_n(&promoter_hook_busy, 1, __ATOMIC_ACQ_REL) == 0) {
+    own_hook = 1;
+    delay_hook = taiHookFunctionImport(&promoter_delay_ref, "ScePromoterUtil", TAI_ANY_LIBRARY,
+                                       0x4B675D05, promoter_delay_patched);
+  }
 
   res = scePromoterUtilityPromotePkgWithRif(path, 1);
 
-  if (delay_hook >= 0)
-    taiHookRelease(delay_hook, promoter_delay_ref);
+  int hook_left = 0;
+  if (delay_hook >= 0 && taiHookRelease(delay_hook, promoter_delay_ref) < 0) {
+    promoter_hook_stuck = 1;
+    hook_left = 1;
+  }
+  if (own_hook)
+    __atomic_store_n(&promoter_hook_busy, 0, __ATOMIC_RELEASE);
 
   if (res < 0)
+    return res;
+
+  // Never unload the module while a hook on its imports may still be installed
+  if (hook_left)
     return res;
 
   res = scePromoterUtilityExit();
