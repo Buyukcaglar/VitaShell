@@ -35,7 +35,7 @@
 <text x="697.3" y="177.5" font-size="12.5" fill="#1f2328">&gt; 671 s, did not finish</text>
 <path d="M210,188 h73.0 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-73.0 z" fill="#257de0"/>
 <text x="295.0" y="203.5" font-size="12.5" fill="#1f2328">107.8 s  (&gt; 6× faster)</text>
-<text x="24" y="258" font-size="11.5" fill="#59636e">PS Vita 3.74 · SanDisk 1 TB microSD in SD2Vita · exFAT, 64 KiB clusters · installs started over FTP</text>
+<text x="24" y="258" font-size="11.5" fill="#59636e">PS Vita 3.65 · SanDisk 1 TB microSD in SD2Vita · exFAT, 64 KiB clusters · installs started over FTP</text>
 <text x="24" y="276" font-size="11.5" fill="#59636e">Same card and test packages, no kernel patches loaded, single runs. big_files (9 large files) is card-bound:</text>
 <text x="24" y="294" font-size="11.5" fill="#59636e">its extract phase is about 21% faster, within run-to-run noise of the whole install.</text>
 <text x="24" y="312" font-size="11.5" fill="#59636e">many_small is bound by exFAT folder creation; the vwmkdir kernel plugin takes it to ~40 s.</text>

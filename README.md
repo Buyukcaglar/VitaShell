@@ -20,7 +20,7 @@
 | 50 ms promote polling (instead of Sony's 1 s) | 0.2–0.8 s less on every install |
 
 For installs with many folders, add the [vwmkdir](https://github.com/Buyukcaglar/vwmkdir) kernel
-plugin (firmware 3.74): it makes exFAT folder creation 12× faster.
+plugin (firmware 3.65): it makes exFAT folder creation 12× faster.
 
 ---
 
