@@ -116,9 +116,10 @@ static int promotePsmLocked(const char *path, const char *titleid) {
     checkAppExist) runs under promoter_lock, so no other thread can unload the module while
     the hook is installed (the hook patches the module's import table, so it would affect any
     promote running at the same time);
-  - only on firmware where it was measured (3.74, real version via SceVshBridge, so a spoofed
-    version string does not enable it); elsewhere, or if the hook can't be installed, promote
-    runs exactly as before;
+  - only on firmware where it was measured: 3.65, the real version read through SceVshBridge.
+    The test console runs 3.65 (Enso) with HENkaku's version spoofing set to 3.74, so the
+    spoofed value (what sceKernelGetSystemSwVersion and the kernel report) must not decide
+    this. Elsewhere, or if the hook can't be installed, promote runs exactly as before;
   - if releasing the hook ever fails, the hook stays installed and ScePromoterUtil stays
     loaded until VitaShell exits (it is never unloaded with a live hook); later promotes keep
     the shortened waits through that hook, and no second hook is installed.
@@ -135,14 +136,16 @@ static int promoter_delay_patched(SceUInt usec) {
   return TAI_CONTINUE(int, promoter_delay_ref, usec);
 }
 
-// Firmware on which the shortened polling was validated (major.minor, BCD)
+// Firmware on which the shortened polling was measured (major.minor, BCD, real version)
+#define PROMOTER_HOOK_FW 0x0365
+
 static int promoterHookSupported() {
   SceKernelFwInfo info;
   memset(&info, 0, sizeof(info));
   info.size = sizeof(info);
   if (_vshSblGetSystemSwVersion(&info) < 0)
     return 0;
-  return (info.version >> 16) == 0x0374;
+  return (info.version >> 16) == PROMOTER_HOOK_FW;
 }
 
 static int promoteAppLocked(const char *path) {
