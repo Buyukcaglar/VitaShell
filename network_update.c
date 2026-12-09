@@ -85,27 +85,36 @@ EXIT:
   return sceKernelExitDeleteThread(0);
 }
 
-void installUpdater() {
-  // Recursively clean up pkg directory
+static int installUpdater(void) {
+  // Existing staging may contain the only copy of a user folder.
+  int res = sceIoMkdir(PACKAGE_DIR, 0777);
+  if (res < 0)
+    return res;
+  res = sceIoMkdir(PACKAGE_DIR "/sce_sys", 0777);
+  if (res >= 0)
+    res = writePackageFile(PACKAGE_DIR "/eboot.bin", &_binary_resources_updater_eboot_bin_start,
+                           (int)&_binary_resources_updater_eboot_bin_size);
+  if (res >= 0)
+    res = writePackageFile(PACKAGE_DIR "/sce_sys/param.sfo", &_binary_resources_updater_param_bin_start,
+                           (int)&_binary_resources_updater_param_bin_size);
+  if (res >= 0)
+    res = makeHeadBin();
+  if (res >= 0)
+    res = promoteApp(PACKAGE_DIR);
   removePath(PACKAGE_DIR, NULL);
-  sceIoMkdir(PACKAGE_DIR, 0777);
-
-  // Make dir
-  sceIoMkdir("ux0:data/pkg/sce_sys", 0777);
-
-  // Write VitaShell updater files
-  WriteFile("ux0:data/pkg/eboot.bin", (void *)&_binary_resources_updater_eboot_bin_start, (int)&_binary_resources_updater_eboot_bin_size);
-  WriteFile("ux0:data/pkg/sce_sys/param.sfo", (void *)&_binary_resources_updater_param_bin_start, (int)&_binary_resources_updater_param_bin_size);
-
-  // Make head.bin
-  makeHeadBin();
-
-  // Promote app
-  promoteApp(PACKAGE_DIR);
+  return res;
 }
 
 int update_extract_thread(SceSize args, void *argp) {
   SceUID thid = -1;
+  int handed_off = 0;
+  int owned = 0;
+  if (!ftpvita_try_begin_install()) {
+    closeWaitDialog();
+    setDialogStep(DIALOG_STEP_CANCELED);
+    errorDialog(VITASHELL_ERROR_ALREADY_RUNNING);
+    return sceKernelExitDeleteThread(0);
+  }
 
   // Lock power timers
   powerLock();
@@ -115,15 +124,18 @@ int update_extract_thread(SceSize args, void *argp) {
   sceKernelDelayThread(DIALOG_WAIT); // Needed to see the percentage
 
   // Install updater
-  installUpdater();
-
-  // Recursively clean up pkg directory
-  removePath(PACKAGE_DIR, NULL);
-  sceIoMkdir(PACKAGE_DIR, 0777);
+  int res = installUpdater();
+  if (res >= 0)
+    res = sceIoMkdir(PACKAGE_DIR, 0777);
+  if (res < 0) {
+    closeWaitDialog();
+    errorDialog(res);
+    goto EXIT;
+  }
+  owned = 1;
 
   // Open archive
-  archiveClearPassword();
-  int res = archiveOpen(VITASHELL_UPDATE_FILE);
+  res = archiveOpenFresh(VITASHELL_UPDATE_FILE);
   if (res < 0) {
     closeWaitDialog();
     errorDialog(res);
@@ -151,15 +163,15 @@ int update_extract_thread(SceSize args, void *argp) {
   param.cancelHandler = cancelHandler;
 
   res = extractArchivePath(src_path, PACKAGE_DIR "/", &param);
+  int close_res = archiveClose();
+  if (res > 0 && close_res < 0)
+    res = close_res;
   if (res <= 0) {
     closeWaitDialog();
     setDialogStep(DIALOG_STEP_CANCELED);
     errorDialog(res);
     goto EXIT;
   }
-
-  // Remove update file
-  sceIoRemove(VITASHELL_UPDATE_FILE);
 
   // Make head.bin
   res = makeHeadBin();
@@ -168,6 +180,7 @@ int update_extract_thread(SceSize args, void *argp) {
     errorDialog(res);
     goto EXIT;
   }
+  sceIoRemove(VITASHELL_UPDATE_FILE);
 
   // Set progress to 100%
   sceMsgDialogProgressBarSetValue(SCE_MSG_DIALOG_PROGRESSBAR_TARGET_BAR_DEFAULT, 100);
@@ -176,11 +189,19 @@ int update_extract_thread(SceSize args, void *argp) {
   // Close
   sceMsgDialogClose();
 
+  // The updater consumes PACKAGE_DIR after launch. Keep the reservation
+  // until launchAppByUriExit exits this process.
+  handed_off = 1;
   setDialogStep(DIALOG_STEP_EXTRACTED);
 
 EXIT:
   if (thid >= 0)
     sceKernelWaitThreadEnd(thid, NULL, NULL);
+  if (!handed_off) {
+    if (owned)
+      removePath(PACKAGE_DIR, NULL);
+    ftpvita_end_install();
+  }
 
   // Unlock power timers
   powerUnlock();

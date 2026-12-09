@@ -416,8 +416,7 @@ static int handleFile(const char *file, FileListEntry *entry) {
       break;
       
     case FILE_TYPE_ARCHIVE:
-      archiveClearPassword();
-      res = archiveOpen(file);
+      res = archiveOpenFresh(file);
       if (res >= 0 && archiveNeedPassword()) {
         initImeDialog(language_container[ENTER_PASSWORD], "", 128, SCE_IME_TYPE_BASIC_LATIN, 0, 1);
         setDialogStep(DIALOG_STEP_ENTER_PASSWORD);
@@ -716,8 +715,8 @@ int jump_to_directory_track_current_path(char *path) {
   }
 
   if (symlink_path) {
-    strncpy(symlink_path->last_path, file_list.path, MAX_PATH_LENGTH);
-    strncpy(symlink_path->last_hook, path, MAX_PATH_LENGTH);
+    snprintf(symlink_path->last_path, sizeof(symlink_path->last_path), "%s", file_list.path);
+    snprintf(symlink_path->last_hook, sizeof(symlink_path->last_hook), "%s", path);
     dirLevelUp();
     int _dir_level = dir_level; // we escape from hierarchical dir level structure
     if (change_to_directory(path) < 0) {
@@ -1003,7 +1002,7 @@ int browserMain() {
           }
 
           // Date
-          char date_string[16];
+          char date_string[24];
           getDateString(date_string, date_format, &file_entry->mtime);
 
           char time_string[24];

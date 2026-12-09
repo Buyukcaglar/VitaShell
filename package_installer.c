@@ -330,6 +330,29 @@ int checkAppExist(const char *titleid) {
   return res;
 }
 
+// Never truncate a file in a folder the user supplied for installation.
+int writePackageFile(const char *path, const void *data, int size) {
+  SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL, 0777);
+  if (fd < 0)
+    return fd;
+  int res = 0;
+  for (int done = 0; done < size;) {
+    int n = sceIoWrite(fd, (const uint8_t *)data + done, size - done);
+    if (n <= 0) {
+      res = n < 0 ? n : (int)VITASHELL_ERROR_WRITE_NO_PROGRESS;
+      break;
+    }
+    done += n;
+  }
+  int closed = sceIoClose(fd);
+  if (res >= 0)
+    res = closed;
+  if (res < 0)
+    sceIoRemove(path);
+  return res;
+}
+
+// Returns one for a new header and zero if the original included one.
 int makeHeadBin() {
   uint8_t hmac[16];
   uint32_t off;
@@ -354,8 +377,10 @@ int makeHeadBin() {
   getSfoString(sfo_buffer, "TITLE_ID", titleid, sizeof(titleid));
 
   // Enforce TITLE_ID format
-  if ((strlen(titleid) != 9) || (strncmp(titleid, strupr(titleid), 9) != 0))
+  if ((strlen(titleid) != 9) || (strncmp(titleid, strupr(titleid), 9) != 0)) {
+    free(sfo_buffer);
     return VITASHELL_ERROR_INVALID_TITLEID;
+  }
 
   // Get content id
   char contentid[48];
@@ -367,6 +392,8 @@ int makeHeadBin() {
 
   // Allocate head.bin buffer
   uint8_t *head_bin = malloc((int)&_binary_resources_head_bin_size);
+  if (!head_bin)
+    return VITASHELL_ERROR_NO_MEMORY;
   memcpy(head_bin, (void *)&_binary_resources_head_bin_start, (int)&_binary_resources_head_bin_size);
 
   // Write full title id
@@ -392,37 +419,48 @@ int makeHeadBin() {
   memcpy(&head_bin[len], hmac, 16);
 
   // Make dir
-  sceIoMkdir(PACKAGE_DIR "/sce_sys/package", 0777);
-
-  // Write head.bin
-  WriteFile(HEAD_BIN, head_bin, (int)&_binary_resources_head_bin_size);
+  res = sceIoMkdir(PACKAGE_DIR "/sce_sys/package", 0777);
+  if (res >= 0 || res == (int)SCE_ERROR_ERRNO_EEXIST)
+    res = writePackageFile(HEAD_BIN, head_bin, (int)&_binary_resources_head_bin_size);
 
   free(head_bin);
 
-  return 0;
+  return res < 0 ? res : 1;
 }
 
-int installPackage(const char *file) {
+static int installPackageLocked(const char *file, int *owned) {
   int res;
 
-  // Recursively clean up pkg directory
-  removePath(PACKAGE_DIR, NULL);
-
-  // Open archive
-  archiveClearPassword();
-  res = archiveOpen(file);
+  // Claim archive state before touching the shared staging directory.
+  res = archiveOpenFresh(file);
   if (res < 0)
     return res;
 
-  // Src path
   char src_path[MAX_PATH_LENGTH];
+  int n = snprintf(src_path, sizeof(src_path), "%s/sce_sys/param.sfo", file);
+  if (n < 0 || n >= sizeof(src_path) || archiveFileGetstat(src_path, NULL) < 0) {
+    archiveClose();
+    return VITASHELL_ERROR_INVALID_ARGUMENT;
+  }
+
+  // A pre-existing stage may be someone's only copy after an interrupted move.
+  res = sceIoMkdir(PACKAGE_DIR, 0777);
+  if (res < 0) {
+    archiveClose();
+    return res;
+  }
+  *owned = 1;
+
+  // Src path
   strcpy(src_path, file);
   addEndSlash(src_path);
 
   // Extract process
   res = extractArchivePath(src_path, PACKAGE_DIR "/", NULL);
-  if (res < 0)
-    return res;
+  if (res <= 0) {
+    archiveClose();
+    return res < 0 ? res : -1;
+  }
 
   // Close archive
   res = archiveClose();
@@ -442,12 +480,58 @@ int installPackage(const char *file) {
   return 0;
 }
 
+int installPackage(const char *file) {
+  if (!file || !*file || strlen(file) > MAX_PATH_LENGTH - 2)
+    return VITASHELL_ERROR_INVALID_ARGUMENT;
+  if (!ftpvita_try_begin_install())
+    return VITASHELL_ERROR_ALREADY_RUNNING;
+  int owned = 0;
+  int res = installPackageLocked(file, &owned);
+  if (owned)
+    removePath(PACKAGE_DIR, NULL);
+  ftpvita_end_install();
+  return res;
+}
+
+static int moveToVacantPath(const char *from, const char *to) {
+  SceIoStat st;
+  int res = sceIoGetstat(to, &st);
+  if (res >= 0)
+    return SCE_ERROR_ERRNO_EEXIST;
+  if (res != (int)0x80010002) // ENOENT
+    return res;
+  return sceIoRename(from, to);
+}
+
+static void installFailed(int error, const char *original, int new_header) {
+  if (original) {
+    if (new_header)
+      sceIoRemove(HEAD_BIN);
+    int rollback = moveToVacantPath(PACKAGE_DIR, original);
+    if (rollback < 0) {
+      infoDialog("Install failed (0x%08X). Restore failed (0x%08X). "
+                 "Recover the original folder from " PACKAGE_DIR ".", error, rollback);
+      return;
+    }
+  }
+  errorDialog(error);
+}
+
 int install_thread(SceSize args_size, InstallArguments *args) {
   int res;
   SceUID thid = -1;
   char path[MAX_PATH_LENGTH];
   SceIoStat stat;
   int isFolder = 0;
+  int owned = 0;
+  int opened = 0;
+
+  if (!ftpvita_try_begin_install()) {
+    closeWaitDialog();
+    setDialogStep(DIALOG_STEP_CANCELED);
+    errorDialog(VITASHELL_ERROR_ALREADY_RUNNING);
+    return sceKernelExitDeleteThread(0);
+  }
 
   // Lock power timers
   powerLock();
@@ -455,9 +539,6 @@ int install_thread(SceSize args_size, InstallArguments *args) {
   // Set progress to 0%
   sceMsgDialogProgressBarSetValue(SCE_MSG_DIALOG_PROGRESSBAR_TARGET_BAR_DEFAULT, 0);
   sceKernelDelayThread(DIALOG_WAIT); // Needed to see the percentage
-
-  // Recursively clean up pkg directory
-  removePath(PACKAGE_DIR, NULL);
 
   res = sceIoGetstat(args->file, &stat);
   if (res < 0) {
@@ -508,7 +589,7 @@ int install_thread(SceSize args_size, InstallArguments *args) {
       }
     }
 
-    res = sceIoRename(args->file, PACKAGE_DIR);
+    res = moveToVacantPath(args->file, PACKAGE_DIR);
     if (res < 0) {
       closeWaitDialog();
       setDialogStep(DIALOG_STEP_CANCELED);
@@ -521,7 +602,6 @@ int install_thread(SceSize args_size, InstallArguments *args) {
     isFolder = 1;
   } else {
     // Open archive
-    archiveClearPassword();
     res = archiveOpenForInstall(args->file);
     if (res < 0) {
       closeWaitDialog();
@@ -529,6 +609,7 @@ int install_thread(SceSize args_size, InstallArguments *args) {
       goto EXIT;
     }
 
+    opened = 1;
     // If you canceled at the time archiveOpen was working,
     // it would still open the full permission dialog instead of termiating.
     // So terminate now
@@ -584,6 +665,14 @@ int install_thread(SceSize args_size, InstallArguments *args) {
     if (checkMemoryCardFreeSpace(PACKAGE_DIR, size))
       goto EXIT;
 
+    res = sceIoMkdir(PACKAGE_DIR, 0777);
+    if (res < 0) {
+      closeWaitDialog();
+      errorDialog(res);
+      goto EXIT;
+    }
+    owned = 1;
+
     // Update thread
     thid = createStartUpdateThread(size + folders*DIRECTORY_SIZE, 1);
 
@@ -606,6 +695,7 @@ int install_thread(SceSize args_size, InstallArguments *args) {
 
     // Close archive
     res = archiveClose();
+    opened = 0;
     if (res < 0) {
       closeWaitDialog();
       errorDialog(res);
@@ -617,19 +707,16 @@ int install_thread(SceSize args_size, InstallArguments *args) {
   res = makeHeadBin();
   if (res < 0) {
     closeWaitDialog();
-    errorDialog(res);
-    // If failed, move package folder back
-    if (isFolder) sceIoRename(PACKAGE_DIR, args->file);
+    installFailed(res, isFolder ? args->file : NULL, 0);
     goto EXIT;
   }
+  int new_header = res > 0;
 
   // Promote app
   res = promoteApp(PACKAGE_DIR);
   if (res < 0) {
     closeWaitDialog();
-    errorDialog(res);
-    // If failed, move package folder back
-    if (isFolder) sceIoRename(PACKAGE_DIR, args->file);
+    installFailed(res, isFolder ? args->file : NULL, new_header);
     goto EXIT;
   }
 
@@ -645,9 +732,14 @@ int install_thread(SceSize args_size, InstallArguments *args) {
 EXIT:
   if (thid >= 0)
     sceKernelWaitThreadEnd(thid, NULL, NULL);
+  if (opened)
+    archiveClose();
 
-  // Recursively clean up package_temp directory
-  removePath(PACKAGE_DIR, NULL);
+  // Only extracted data from this attempt is disposable. Never remove a
+  // moved original, even if the promoter or reverse rename failed.
+  if (owned)
+    removePath(PACKAGE_DIR, NULL);
+  ftpvita_end_install();
 
   // Unlock power timers
   powerUnlock();

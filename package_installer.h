@@ -33,7 +33,8 @@ int promotePsm(const char *path, const char *titleid);
 int deleteApp(const char *titleid);
 int checkAppExist(const char *titleid);
 
-int makeHeadBin();
+int writePackageFile(const char *path, const void *data, int size);
+int makeHeadBin(); // 1 created, 0 already present, negative on failure
 
 int installPackage(const char *file);
 int install_thread(SceSize args_size, InstallArguments *args);

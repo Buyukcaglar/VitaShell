@@ -28,6 +28,7 @@ add_subdirectory(modules/patch)
 add_subdirectory(modules/usbdevice)
 
 include_directories(
+  ftpvita
   modules/kernel
   modules/user
 )
@@ -86,6 +87,7 @@ add_resources(vitashell_res
 
 add_executable(VitaShell
   ${vitashell_res}
+  ftpvita/ftpvita.c
   main.c
   pfs.c
   main_context.c
@@ -155,7 +157,6 @@ add_dependencies(VitaShell usbdevice.skprx)
 
 target_link_libraries(VitaShell
   ${CMAKE_CURRENT_BINARY_DIR}/modules/user/libVitaShellUser_stub_weak.a
-  ftpvita
   vita2d
   vorbisfile
   vorbis
@@ -215,6 +216,7 @@ vita_create_vpk(VitaShell.vpk ${VITA_TITLEID} eboot.bin
   VERSION ${VITA_VERSION}
   NAME ${VITA_APP_NAME}
   FILE pkg/sce_sys/icon0.png sce_sys/icon0.png
+       ftpvita/LICENSE licenses/libftpvita.txt
        pkg/sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
        pkg/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
        pkg/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml

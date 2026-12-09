@@ -1652,7 +1652,11 @@ void archiveSetPassword(char *string) {
   password[sizeof(password) - 1] = '\0';
 }
 
-int archiveClose() {
+// The archive index, password and extraction state are shared by the browser,
+// UI and FTP workers. Hold the reservation until the last node is released.
+static int archive_busy;
+
+static int archiveCloseInternal(void) {
   if (is_psarc)
     return psarcClose();
   
@@ -1671,16 +1675,37 @@ SceMode convert_stat_mode(mode_t mode) {
   return sce_mode;
 }
 
+int archiveClose() {
+  int res = archiveCloseInternal();
+  __atomic_store_n(&archive_busy, 0, __ATOMIC_RELEASE);
+  return res;
+}
+
 static int archiveOpenInternal(const char *file, int check_unsafe);
 
+static int archiveAcquire(const char *file, int check_unsafe, int clear_password) {
+  if (__atomic_exchange_n(&archive_busy, 1, __ATOMIC_ACQUIRE))
+    return VITASHELL_ERROR_ALREADY_RUNNING;
+  if (clear_password)
+    archiveClearPassword();
+  int res = archiveOpenInternal(file, check_unsafe);
+  if (res < 0)
+    __atomic_store_n(&archive_busy, 0, __ATOMIC_RELEASE);
+  return res;
+}
+
 int archiveOpen(const char *file) {
-  return archiveOpenInternal(file, 0);
+  return archiveAcquire(file, 0, 0);
+}
+
+int archiveOpenFresh(const char *file) {
+  return archiveAcquire(file, 0, 1);
 }
 
 // archiveOpen() that also runs the unsafe-fself check in the same pass over the archive,
 // so archiveCheckFilesForUnsafeFself() does not have to read the archive a second time.
 int archiveOpenForInstall(const char *file) {
-  return archiveOpenInternal(file, 1);
+  return archiveAcquire(file, 1, 1);
 }
 
 static int archiveOpenInternal(const char *file, int check_unsafe) {
@@ -1737,10 +1762,10 @@ static int archiveOpenInternal(const char *file, int check_unsafe) {
       if (check_unsafe) {
         // Reading entry data for the check may be what failed: list the archive the
         // original way and leave the check to archiveCheckFilesForUnsafeFself()
-        archiveClose();
+        archiveCloseInternal();
         return archiveOpenInternal(file, 0);
       }
-      archiveClose();
+      archiveCloseInternal();
       return -1;
     }
     
@@ -1773,7 +1798,7 @@ static int archiveOpenInternal(const char *file, int check_unsafe) {
     res = addArchiveEntry(name, &stat, archiveEntryIsDir(archive_entry));
     if (res < 0) {
       archive_read_free(archive);
-      archiveClose();
+      archiveCloseInternal();
       return res;
     }
 

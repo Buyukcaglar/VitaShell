@@ -134,7 +134,7 @@ void drawShellInfo(const char *path) {
   SceDateTime time;
   sceRtcGetCurrentClock(&time, 0);
 
-  char date_string[16];
+  char date_string[24];
   getDateString(date_string, date_format, &time);
 
   char time_string[24];
@@ -1024,6 +1024,7 @@ int dialogSteps() {
       if (ime_result == IME_DIALOG_RESULT_FINISHED) {
         char *password = (char *)getImeDialogInputTextUTF8();
         if (password[0] == '\0') {
+          archiveClose();
           setDialogStep(DIALOG_STEP_NONE);
         } else {
           // TODO: verify password
@@ -1031,6 +1032,7 @@ int dialogSteps() {
           
           FileListEntry *file_entry = fileListGetNthEntry(&file_list, base_pos + rel_pos);
           if (!file_entry) {
+            archiveClose();
             setDialogStep(DIALOG_STEP_NONE);
             break;
           }
@@ -1049,6 +1051,7 @@ int dialogSteps() {
           setDialogStep(DIALOG_STEP_NONE);
         }
       } else if (ime_result == IME_DIALOG_RESULT_CANCELED) {
+        archiveClose();
         setDialogStep(DIALOG_STEP_NONE);
       }
 
@@ -1219,11 +1222,15 @@ int dialogSteps() {
 }
 
 void ftpvita_PROM(ftpvita_client_info_t *client) {
-  char cmd[64];
-  char path[MAX_PATH_LENGTH];
-  sscanf(client->recv_buffer, "%s %s", cmd, path);
-
-  if (installPackage(path) == 0) {
+  const char *path = client->recv_cmd_args;
+  if (!path || !*path || strlen(path) > MAX_PATH_LENGTH - 2) {
+    ftpvita_ext_client_send_ctrl_msg(client, "501 Invalid package path\r\n");
+    return;
+  }
+  int res = installPackage(path);
+  if (res == (int)VITASHELL_ERROR_ALREADY_RUNNING) {
+    ftpvita_ext_client_send_ctrl_msg(client, "450 Install, archive or upload busy\r\n");
+  } else if (res == 0) {
     ftpvita_ext_client_send_ctrl_msg(client, "200 OK PROMOTING\r\n");
   } else {
     ftpvita_ext_client_send_ctrl_msg(client, "500 ERROR PROMOTING\r\n");
