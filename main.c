@@ -840,9 +840,12 @@ int dialogSteps() {
  
     case DIALOG_STEP_INSTALL_WARNING:
     {
+      // The answer belongs to the pending warning only; the installer consumes it once
       if (msg_result == MESSAGE_DIALOG_RESULT_YES) {
+        installWarningAnswer(1);
         setDialogStep(DIALOG_STEP_INSTALL_WARNING_AGREED);
       } else if (msg_result == MESSAGE_DIALOG_RESULT_NO) {
+        installWarningAnswer(0);
         setDialogStep(DIALOG_STEP_CANCELED);
       }
 
@@ -1232,8 +1235,14 @@ void ftpvita_PROM(ftpvita_client_info_t *client) {
     ftpvita_ext_client_send_ctrl_msg(client, "450 Install, archive or upload busy\r\n");
   } else if (res == 0) {
     ftpvita_ext_client_send_ctrl_msg(client, "200 OK PROMOTING\r\n");
+  } else if (res == (int)VITASHELL_ERROR_PROMOTED_CLEANUP_FAILED) {
+    // Installed; only the promoter teardown failed: a client must not repeat the install
+    ftpvita_ext_client_send_ctrl_msg(client, "250 PROMOTED, PROMOTER CLEANUP FAILED, RESTART VITASHELL\r\n");
   } else {
-    ftpvita_ext_client_send_ctrl_msg(client, "500 ERROR PROMOTING\r\n");
+    // M3 (audit 2026-12-14): the error code lets a client tell e.g. a collision from any other failure
+    char msg[48];
+    snprintf(msg, sizeof(msg), "500 ERROR PROMOTING 0x%08X\r\n", (unsigned int)res);
+    ftpvita_ext_client_send_ctrl_msg(client, msg);
   }
 }
 

@@ -59,9 +59,13 @@ int getDownloadFileSize(const char *src, uint64_t *size) {
   if (res < 0)
     goto ERROR_EXIT;
 
-  if (statusCode == 200) {
-    res = sceHttpGetResponseContentLength(reqId, size);
+  // Any other status has no size of the file (and its body is not the file)
+  if (statusCode != 200) {
+    res = VITASHELL_ERROR_HTTP_STATUS;
+    goto ERROR_EXIT;
   }
+
+  res = sceHttpGetResponseContentLength(reqId, size);
 
 ERROR_EXIT:
   if (reqId >= 0)
@@ -128,11 +132,19 @@ ERROR_EXIT:
   return res;
 }
 
+/*
+  Downloads src to dst. The body goes to an exclusive temporary file next to dst and replaces
+  dst only once it is complete: HTTP 200, every byte written, as many bytes as the
+  Content-Length (when the server sends one) and a checked close. On an error or a cancel the
+  temporary file is removed and dst is left as it was. Returns 1 when dst was replaced, 0 when
+  canceled, a negative error otherwise.
+*/
 int downloadFile(const char *src, const char *dst, FileProcessParam *param) {
   int res;
   int statusCode;
   int tmplId = -1, connId = -1, reqId = -1;
-  SceUID fd = -1;
+  StagedFile out;
+  int staged = 0;
   int ret = 1;
 
   res = sceHttpCreateTemplate(VITASHELL_USER_AGENT, SCE_HTTP_VERSION_1_1, SCE_TRUE);
@@ -161,51 +173,75 @@ int downloadFile(const char *src, const char *dst, FileProcessParam *param) {
   if (res < 0)
     goto ERROR_EXIT;
 
-  if (statusCode == 200) {    
-    res = sceIoOpen(dst, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+  if (statusCode != 200) {
+    res = VITASHELL_ERROR_HTTP_STATUS;
+    goto ERROR_EXIT;
+  }
+
+  // Without a Content-Length (chunked), the end of the body is the only measure
+  uint64_t length = 0;
+  int known_length = sceHttpGetResponseContentLength(reqId, &length) >= 0;
+
+  res = stagedFileOpen(&out, dst, STAGE_ALWAYS);
+  if (res < 0)
+    goto ERROR_EXIT;
+  staged = 1;
+
+  uint8_t buf[4096];
+  uint64_t total = 0;
+
+  while (1) {
+    int read = sceHttpReadData(reqId, buf, sizeof(buf));
+    if (read < 0) {
+      res = read;
+      goto ERROR_EXIT;
+    }
+
+    if (read == 0)
+      break;
+
+    if (read > (int)sizeof(buf)) {
+      res = VITASHELL_ERROR_DOWNLOAD_INCOMPLETE;
+      goto ERROR_EXIT;
+    }
+
+    res = stagedFileWrite(&out, buf, read);
     if (res < 0)
       goto ERROR_EXIT;
 
-    fd = res;
+    total += read;
+    if (known_length && total > length) {
+      res = VITASHELL_ERROR_DOWNLOAD_INCOMPLETE;
+      goto ERROR_EXIT;
+    }
 
-    uint8_t buf[4096];
+    if (param) {
+      if (param->value)
+        (*param->value) += read;
 
-    while (1) {
-      int read = sceHttpReadData(reqId, buf, sizeof(buf));
-      
-      if (read < 0) {
-        res = read;
-        break;
-      }
-      
-      if (read == 0)
-        break;
+      if (param->SetProgress)
+        param->SetProgress(param->value ? *param->value : 0, param->max);
 
-      int written = sceIoWrite(fd, buf, read);
-      
-      if (written < 0) {
-        res = written;
-        break;
-      }
-
-      if (param) {
-        if (param->value)
-          (*param->value) += read;
-
-        if (param->SetProgress)
-          param->SetProgress(param->value ? *param->value : 0, param->max);
-
-        if (param->cancelHandler && param->cancelHandler()) {
-          ret = 0;
-          break;
-        }
+      if (param->cancelHandler && param->cancelHandler()) {
+        ret = 0;
+        res = 0;
+        goto ERROR_EXIT;
       }
     }
   }
 
+  if (known_length && total != length) {
+    res = VITASHELL_ERROR_DOWNLOAD_INCOMPLETE;
+    goto ERROR_EXIT;
+  }
+
+  // Checked close, size check, then the replacement of dst
+  res = stagedFileCommit(&out, (SceOff)total);
+  staged = 0;
+
 ERROR_EXIT:
-  if (fd >= 0)
-    sceIoClose(fd);
+  if (staged)
+    stagedFileAbort(&out);
 
   if (reqId >= 0)
     sceHttpDeleteRequest(reqId);
@@ -248,9 +284,9 @@ int downloadFileProcess(const char *url, const char *dest, int successStep) {
   param.SetProgress = SetProgress;
   param.cancelHandler = cancelHandler;
 
+  // A failed or canceled download leaves dest as it was
   int res = downloadFile(url, dest, &param);
   if (res <= 0) {
-    sceIoRemove(dest);
     closeWaitDialog();
     setDialogStep(DIALOG_STEP_CANCELED);
     errorDialog(res);

@@ -37,6 +37,7 @@ int writePackageFile(const char *path, const void *data, int size);
 int makeHeadBin(); // 1 created, 0 already present, negative on failure
 
 int installPackage(const char *file);
+void installWarningAnswer(int yes);
 int install_thread(SceSize args_size, InstallArguments *args);
 
 #endif

@@ -88,41 +88,80 @@ void infoDialog(const char *msg, ...) {
   setDialogStep(DIALOG_STEP_INFO);
 }
 
-int checkMemoryCardFreeSpace(const char *path, uint64_t size) {
+// Free bytes and allocation unit of the device `path` is on. A failed query is an error, never
+// "0 bytes free" or "enough". cluster_size is 0 when the query does not report one.
+int getDeviceFreeSpace(const char *path, uint64_t *free_size, uint32_t *cluster_size) {
   char device[8];
-  uint64_t free_size = 0, max_size = 0, extra_space = 0;
-  
-  char *p = strchr(path, ':');
-  if (p) {
-    strncpy(device, path, p - path + 1);
-    device[p - path + 1] = '\0';
-  }
+  const char *p = path ? strchr(path, ':') : NULL;
+  if (!p || p - path + 1 >= (int)sizeof(device))
+    return VITASHELL_ERROR_INVALID_ARGUMENT;
 
-  if (strcmp(device, "ux0:") == 0) {
-    extra_space = 40 * 1024 * 1024;
-  }
+  memcpy(device, path, p - path + 1);
+  device[p - path + 1] = '\0';
 
+  *free_size = 0;
+  *cluster_size = 0;
+
+  int res;
   if (is_safe_mode) {
-    sceAppMgrGetDevInfo(device, &max_size, &free_size);
+    uint64_t max_size = 0;
+    res = sceAppMgrGetDevInfo(device, &max_size, free_size);
+    if (res < 0)
+      return res;
   } else {
     SceIoDevInfo info;
     memset(&info, 0, sizeof(SceIoDevInfo));
-    sceIoDevctl(device, 0x3001, NULL, 0, &info, sizeof(SceIoDevInfo));
-    free_size = info.free_size;
-    max_size = info.max_size;
-  }
-
-  if (size >= (free_size + extra_space)) {
-    closeWaitDialog();
-
-    char size_string[16];
-    getSizeString(size_string, size - (free_size + extra_space));
-    infoDialog(language_container[NO_SPACE_ERROR], size_string);
-
-    return 1;
+    res = sceIoDevctl(device, 0x3001, NULL, 0, &info, sizeof(SceIoDevInfo));
+    if (res < 0)
+      return res;
+    if (info.free_size < 0 || info.max_size < info.free_size)
+      return VITASHELL_ERROR_FREE_SPACE_QUERY;
+    *free_size = info.free_size;
+    *cluster_size = info.cluster_size;
   }
 
   return 0;
+}
+
+// 0 if `size` bytes fit; VITASHELL_ERROR_NOT_ENOUGH_SPACE (with the shortfall) if they do not;
+// the query's error if the free space is unknown. No dialog.
+int checkFreeSpace(const char *path, uint64_t size, uint64_t *shortfall) {
+  uint64_t free_size = 0;
+  uint32_t cluster_size = 0;
+  if (shortfall)
+    *shortfall = 0;
+
+  int res = getDeviceFreeSpace(path, &free_size, &cluster_size);
+  if (res < 0)
+    return res;
+
+  if (size > free_size) {
+    if (shortfall)
+      *shortfall = size - free_size;
+    return VITASHELL_ERROR_NOT_ENOUGH_SPACE;
+  }
+
+  return 0;
+}
+
+// Shows why `size` bytes can't be written to `path` and returns 1, or returns 0 if they fit
+int checkMemoryCardFreeSpace(const char *path, uint64_t size) {
+  uint64_t shortfall = 0;
+  int res = checkFreeSpace(path, size, &shortfall);
+  if (res == 0)
+    return 0;
+
+  closeWaitDialog();
+
+  if (res == VITASHELL_ERROR_NOT_ENOUGH_SPACE) {
+    char size_string[16];
+    getSizeString(size_string, shortfall);
+    infoDialog(language_container[NO_SPACE_ERROR], size_string);
+  } else {
+    errorDialog(res);
+  }
+
+  return 1;
 }
 
 static int power_tick_thread(SceSize args, void *argp) {

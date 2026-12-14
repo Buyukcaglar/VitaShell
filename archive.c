@@ -829,61 +829,70 @@ int archiveCheckFilesForUnsafeFself() {
   return verdict;
 }
 
+/*
+  Listing and size walks fail as a whole: a path that is not in the tree, a failed allocation,
+  a joined path that does not fit or a size sum that overflows is an error, never a shorter
+  list or a smaller total. On an error the list is emptied.
+*/
+static FileListEntry *newArchiveListEntry(const char *name, int is_folder) {
+  FileListEntry *entry = malloc(sizeof(FileListEntry));
+  if (!entry)
+    return NULL;
+
+  memset(entry, 0, sizeof(FileListEntry));
+  entry->name_length = strlen(name) + (is_folder ? 1 : 0);
+  entry->name = malloc(entry->name_length + 1);
+  if (!entry->name) {
+    free(entry);
+    return NULL;
+  }
+
+  strcpy(entry->name, name);
+  if (is_folder)
+    addEndSlash(entry->name);
+  entry->is_folder = is_folder;
+  entry->type = is_folder ? FILE_TYPE_UNKNOWN : getFileType(entry->name);
+  return entry;
+}
+
 int fileListGetArchiveEntries(FileList *list, const char *path, int sort) {
   if (is_psarc)
     return fileListGetPsarcEntries(list, path, sort);
-  
-  int res;
 
   if (!list)
     return VITASHELL_ERROR_ILLEGAL_ADDR;
 
-  FileListEntry *entry = malloc(sizeof(FileListEntry));
-  if (entry) {
-    entry->name_length = strlen(DIR_UP);
-    entry->name = malloc(entry->name_length + 1);
-    strcpy(entry->name, DIR_UP);
-    entry->is_folder = 1;
-    entry->is_symlink = 0;
-    entry->type = FILE_TYPE_UNKNOWN;
-    fileListAddEntry(list, entry, sort);
-  }
-  
-  // Traverse
   ArchiveFileNode *curr = findArchiveNode(archiveRelativePath(path));
-  if (curr)
-    curr = curr->child;
-  while (curr) {
-    FileListEntry *entry = malloc(sizeof(FileListEntry));
-    if (entry) {
-      entry->is_symlink = 0;
-      entry->is_folder = SCE_S_ISDIR(curr->stat.st_mode);
-      if (entry->is_folder) {
-        entry->name_length = strlen(curr->name) + 1;
-        entry->name = malloc(entry->name_length + 1);
-        strcpy(entry->name, curr->name);
-        addEndSlash(entry->name);
-        entry->type = FILE_TYPE_UNKNOWN;
-        list->folders++;
-      } else {
-        entry->name_length = strlen(curr->name);
-        entry->name = malloc(entry->name_length + 1);
-        strcpy(entry->name, curr->name);
-        entry->type = getFileType(entry->name);
-        list->files++;
-      }
+  if (!curr || !SCE_S_ISDIR(curr->stat.st_mode))
+    return VITASHELL_ERROR_ARCHIVE_TREE;
 
-      entry->size = curr->stat.st_size;
-      
-      memcpy(&entry->ctime, (SceDateTime *)&curr->stat.st_ctime, sizeof(SceDateTime));
-      memcpy(&entry->mtime, (SceDateTime *)&curr->stat.st_mtime, sizeof(SceDateTime));
-      memcpy(&entry->atime, (SceDateTime *)&curr->stat.st_atime, sizeof(SceDateTime));
-      
-      fileListAddEntry(list, entry, sort);
+  FileListEntry *entry = newArchiveListEntry(DIR_UP, 0);
+  if (!entry)
+    return VITASHELL_ERROR_NO_MEMORY;
+  entry->is_folder = 1;
+  fileListAddEntry(list, entry, sort);
+
+  // Traverse
+  for (curr = curr->child; curr; curr = curr->next) {
+    int is_folder = SCE_S_ISDIR(curr->stat.st_mode);
+    entry = newArchiveListEntry(curr->name, is_folder);
+    if (!entry) {
+      fileListEmpty(list);
+      return VITASHELL_ERROR_NO_MEMORY;
     }
-    
-    // Get next entry in this directory
-    curr = curr->next;
+
+    if (is_folder)
+      list->folders++;
+    else
+      list->files++;
+
+    entry->size = curr->stat.st_size;
+
+    memcpy(&entry->ctime, (SceDateTime *)&curr->stat.st_ctime, sizeof(SceDateTime));
+    memcpy(&entry->mtime, (SceDateTime *)&curr->stat.st_mtime, sizeof(SceDateTime));
+    memcpy(&entry->atime, (SceDateTime *)&curr->stat.st_atime, sizeof(SceDateTime));
+
+    fileListAddEntry(list, entry, sort);
   }
 
   return 0;
@@ -893,59 +902,86 @@ int getArchivePathInfo(const char *path, uint64_t *size, uint32_t *folders,
                        uint32_t *files, int (* handler)(const char *path)) {
   if (is_psarc)
     return getPsarcPathInfo(path, size, folders, files, handler);
-  
+
   SceIoStat stat;
   memset(&stat, 0, sizeof(SceIoStat));
 
   int res = archiveFileGetstat(path, &stat);
   if (res < 0)
     return res;
-  
+
   if (SCE_S_ISDIR(stat.st_mode)) {
     FileList list;
     memset(&list, 0, sizeof(FileList));
-    fileListGetArchiveEntries(&list, path, SORT_NONE);
-
-    FileListEntry *entry = list.head->next; // Ignore ..
-
-    int i;
-    for (i = 0; i < list.length - 1; i++, entry = entry->next) {
-      char *new_path = malloc(strlen(path) + strlen(entry->name) + 2);
-      snprintf(new_path, MAX_PATH_LENGTH, "%s%s", path, entry->name);
-      
-      if (handler && handler(new_path)) {
-        free(new_path);
-        continue;
-      }
-      
-      if (entry->is_folder) {
-        int ret = getArchivePathInfo(new_path, size, folders, files, handler);
-        if (ret <= 0) {
-          free(new_path);
-          fileListEmpty(&list);
-          return ret;
-        }
-      } else {
-        if (size)
-          (*size) += entry->size;
-
-        if (files)
-          (*files)++;
-      }
-
-      free(new_path);
+    res = fileListGetArchiveEntries(&list, path, SORT_NONE);
+    if (res < 0)
+      return res;
+    if (!list.head) {
+      fileListEmpty(&list);
+      return VITASHELL_ERROR_ARCHIVE_TREE;
     }
 
-    if (folders)
-      (*folders)++;
+    char *new_path = malloc(MAX_PATH_LENGTH);
+    if (!new_path) {
+      fileListEmpty(&list);
+      return VITASHELL_ERROR_NO_MEMORY;
+    }
 
+    int ret = 1;
+    FileListEntry *entry;
+    for (entry = list.head->next; entry; entry = entry->next) { // Ignore ..
+      int n = snprintf(new_path, MAX_PATH_LENGTH, "%s%s", path, entry->name);
+      if (n < 0 || n >= MAX_PATH_LENGTH) {
+        ret = VITASHELL_ERROR_PATH_TOO_LONG;
+        break;
+      }
+
+      if (handler && handler(new_path))
+        continue;
+
+      if (entry->is_folder) {
+        ret = getArchivePathInfo(new_path, size, folders, files, handler);
+        if (ret <= 0)
+          break;
+      } else {
+        if (size) {
+          if (entry->size < 0 || *size + (uint64_t)entry->size < *size) {
+            ret = VITASHELL_ERROR_SIZE_OVERFLOW;
+            break;
+          }
+          (*size) += entry->size;
+        }
+
+        if (files) {
+          if (*files == UINT32_MAX) {
+            ret = VITASHELL_ERROR_SIZE_OVERFLOW;
+            break;
+          }
+          (*files)++;
+        }
+      }
+    }
+
+    free(new_path);
     fileListEmpty(&list);
+
+    if (ret <= 0)
+      return ret;
+
+    if (folders) {
+      if (*folders == UINT32_MAX)
+        return VITASHELL_ERROR_SIZE_OVERFLOW;
+      (*folders)++;
+    }
   } else {
     if (handler && handler(path))
       return 1;
-    
-    if (size)
+
+    if (size) {
+      if (stat.st_size < 0 || *size + (uint64_t)stat.st_size < *size)
+        return VITASHELL_ERROR_SIZE_OVERFLOW;
       (*size) += stat.st_size;
+    }
 
     if (files)
       (*files)++;
@@ -954,71 +990,161 @@ int getArchivePathInfo(const char *path, uint64_t *size, uint32_t *folders,
   return 1;
 }
 
-// sceIoWrite() may write less than it was given: write the rest too. A write that makes no
-// progress fails instead of being retried forever.
-static int writeFully(SceUID fd, const void *buf, int size) {
-  const char *p = buf;
+// Bytes the tree takes when every file and folder occupies whole `cluster`-byte units:
+// files are rounded up (an empty file takes none), every folder takes at least one.
+static int addAllocation(ArchiveFileNode *node, uint64_t cluster, uint64_t *bytes) {
+  uint64_t add;
+  if (SCE_S_ISDIR(node->stat.st_mode)) {
+    add = cluster;
+  } else {
+    if (node->stat.st_size < 0)
+      return VITASHELL_ERROR_SIZE_OVERFLOW;
+    uint64_t size = (uint64_t)node->stat.st_size;
+    if (size > UINT64_MAX - (cluster - 1))
+      return VITASHELL_ERROR_SIZE_OVERFLOW;
+    add = (size + cluster - 1) / cluster * cluster;
+  }
 
-  while (size > 0) {
-    int written = sceIoWrite(fd, p, size);
-    if (written < 0)
-      return written;
-    if (written == 0 || written > size)
-      return VITASHELL_ERROR_WRITE_NO_PROGRESS;
-    p += written;
-    size -= written;
+  if (*bytes + add < *bytes)
+    return VITASHELL_ERROR_SIZE_OVERFLOW;
+  *bytes += add;
+
+  ArchiveFileNode *curr;
+  for (curr = node->child; curr; curr = curr->next) {
+    int res = addAllocation(curr, cluster, bytes);
+    if (res < 0)
+      return res;
   }
 
   return 0;
 }
 
-int extractArchiveFile(const char *src_path, const char *dst_path, FileProcessParam *param) {
+int getArchivePathAllocation(const char *path, uint32_t cluster, uint64_t *bytes) {
+  if (is_psarc || cluster == 0)
+    return VITASHELL_ERROR_INVALID_ARGUMENT;
+
+  ArchiveFileNode *node = findArchiveNode(archiveRelativePath(path));
+  if (!node)
+    return VITASHELL_ERROR_ARCHIVE_TREE;
+
+  *bytes = 0;
+  return addAllocation(node, cluster, bytes);
+}
+
+/*
+  Extraction writes through staged publication (file.h): a file is written to an exclusive
+  temporary name next to its destination, verified and only then renamed into place, so a
+  failed, short or cancelled write never truncates or removes an existing file. Before
+  anything is written the destination is checked for a file where the archive has a folder
+  or the other way round (VITASHELL_ERROR_DST_COLLISION).
+
+  archiveClaimFreshDestination() is for a destination folder the caller has just created and
+  owns (the installer's fresh stage, removed as a whole on failure): the next extraction to
+  exactly that path creates files directly and exclusively under their final names. The claim
+  is used once and dropped by every extraction and by archiveClose().
+*/
+static int extract_stage_mode = STAGE_ALWAYS;
+static char fresh_destination[MAX_PATH_LENGTH];
+
+int archiveClaimFreshDestination(const char *dst_path) {
+  int n = snprintf(fresh_destination, sizeof(fresh_destination), "%s", dst_path);
+  if (n < 0 || n >= (int)sizeof(fresh_destination)) {
+    fresh_destination[0] = '\0';
+    return VITASHELL_ERROR_PATH_TOO_LONG;
+  }
+  return 0;
+}
+
+// Set when the writer thread's exit could not be proven: its buffers and semaphores are kept
+// (it may still use them) and no further extraction starts until VitaShell is restarted.
+static void *writer_unsettled = NULL;
+
+// dst_path + name (+ "/") into out (MAX_PATH_LENGTH bytes)
+static int joinExtractPath(char *out, const char *dst_path, const char *name, int is_dir) {
+  int n = snprintf(out, MAX_PATH_LENGTH, "%s%s%s", dst_path, name, is_dir ? "/" : "");
+  if (n < 0 || n >= MAX_PATH_LENGTH)
+    return VITASHELL_ERROR_PATH_TOO_LONG;
+  return 0;
+}
+
+static int statExtractPath(const char *path, SceIoStat *stat) {
+  char p[MAX_PATH_LENGTH];
+  int n = snprintf(p, sizeof(p), "%s", path);
+  if (n < 0 || n >= (int)sizeof(p))
+    return VITASHELL_ERROR_PATH_TOO_LONG;
+  if (n > 1 && p[n - 1] == '/' && p[n - 2] != ':')
+    p[n - 1] = '\0';
+  memset(stat, 0, sizeof(SceIoStat));
+  return sceIoGetstat(p, stat);
+}
+
+// A file where the archive has a folder, or a folder where it has a file, is rejected
+// before anything is written. Below a destination that does not exist nothing can collide.
+static int checkExtractCollisions(ArchiveFileNode *node, const char *dst_path) {
+  SceIoStat stat;
+  int res = statExtractPath(dst_path, &stat);
+  if (res == (int)SCE_ERROR_ERRNO_ENOENT)
+    return 0;
+  if (res < 0)
+    return res;
+
+  int is_dir = SCE_S_ISDIR(node->stat.st_mode);
+  if (is_dir != SCE_S_ISDIR(stat.st_mode))
+    return VITASHELL_ERROR_DST_COLLISION;
+  if (!is_dir)
+    return 0;
+
+  char *path = malloc(MAX_PATH_LENGTH);
+  if (!path)
+    return VITASHELL_ERROR_NO_MEMORY;
+
+  ArchiveFileNode *curr;
+  for (curr = node->child, res = 0; curr && res >= 0; curr = curr->next) {
+    res = joinExtractPath(path, dst_path, curr->name, SCE_S_ISDIR(curr->stat.st_mode));
+    if (res >= 0)
+      res = checkExtractCollisions(curr, path);
+  }
+
+  free(path);
+  return res;
+}
+
+static int extractArchiveFileMode(const char *src_path, const char *dst_path, FileProcessParam *param,
+                                  int mode) {
   SceUID fdsrc = archiveFileOpen(src_path, SCE_O_RDONLY, 0);
   if (fdsrc < 0)
     return fdsrc;
 
   void *buf = memalign(4096, TRANSFER_SIZE);
-  if (!buf) {
+  StagedFile *dst = malloc(sizeof(StagedFile));
+  if (!buf || !dst) {
+    free(dst);
+    free(buf);
     archiveFileClose(fdsrc);
     return VITASHELL_ERROR_NO_MEMORY;
   }
 
-  SceUID fddst = sceIoOpen(dst_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
-  if (fddst < 0) {
+  int res = stagedFileOpen(dst, dst_path, mode);
+  if (res < 0) {
+    free(dst);
     free(buf);
     archiveFileClose(fdsrc);
-    return fddst;
+    return res;
   }
 
   while (1) {
     int read = archiveFileRead(fdsrc, buf, TRANSFER_SIZE);
-
     if (read < 0) {
-      free(buf);
-
-      sceIoClose(fddst);
-      archiveFileClose(fdsrc);
-
-      sceIoRemove(dst_path);
-
-      return read;
+      res = read;
+      goto FAIL;
     }
 
     if (read == 0)
       break;
 
-    int res = writeFully(fddst, buf, read);
-
-    if (res < 0) {
-      free(buf);
-
-      sceIoClose(fddst);
-      archiveFileClose(fdsrc);
-
-      sceIoRemove(dst_path);
-
-      return res;
-    }
+    res = stagedFileWrite(dst, buf, read);
+    if (res < 0)
+      goto FAIL;
 
     if (param) {
       if (param->value)
@@ -1028,14 +1154,8 @@ int extractArchiveFile(const char *src_path, const char *dst_path, FileProcessPa
         param->SetProgress(param->value ? *param->value : 0, param->max);
 
       if (param->cancelHandler && param->cancelHandler()) {
-        free(buf);
-
-        sceIoClose(fddst);
-        archiveFileClose(fdsrc);
-
-        sceIoRemove(dst_path);
-
-        return 0;
+        res = 0;
+        goto FAIL;
       }
     }
   }
@@ -1043,14 +1163,21 @@ int extractArchiveFile(const char *src_path, const char *dst_path, FileProcessPa
   free(buf);
   archiveFileClose(fdsrc);
 
-  // A failed close can lose buffered data: don't keep the file
-  int res = sceIoClose(fddst);
-  if (res < 0) {
-    sceIoRemove(dst_path);
-    return res;
-  }
+  // A failed close can lose buffered data: the file is then not published
+  res = stagedFileCommit(dst, -1);
+  free(dst);
+  return res < 0 ? res : 1;
 
-  return 1;
+FAIL:
+  stagedFileAbort(dst);
+  free(dst);
+  free(buf);
+  archiveFileClose(fdsrc);
+  return res;
+}
+
+int extractArchiveFile(const char *src_path, const char *dst_path, FileProcessParam *param) {
+  return extractArchiveFileMode(src_path, dst_path, param, extract_stage_mode);
 }
 
 /*
@@ -1102,10 +1229,14 @@ static int prepareExtractNodes(ArchiveFileNode *dir, const char *dst_path, FileP
   ArchiveFileNode *curr;
   for (curr = dir->child; curr; curr = curr->next) {
     int is_dir = SCE_S_ISDIR(curr->stat.st_mode);
-    char *new_dst_path = malloc(strlen(dst_path) + strlen(curr->name) + 2);
+    char *new_dst_path = malloc(MAX_PATH_LENGTH);
     if (!new_dst_path)
       return VITASHELL_ERROR_NO_MEMORY;
-    sprintf(new_dst_path, "%s%s%s", dst_path, curr->name, is_dir ? "/" : "");
+    ret = joinExtractPath(new_dst_path, dst_path, curr->name, is_dir);
+    if (ret < 0) {
+      free(new_dst_path);
+      return ret;
+    }
 
     if (is_dir) {
       ret = prepareExtractNodes(curr, new_dst_path, param, pending);
@@ -1124,29 +1255,30 @@ static int prepareExtractNodes(ArchiveFileNode *dir, const char *dst_path, FileP
 
 static int writeArchiveEntry(struct archive *archive, const char *dst_path, void *buf,
                              FileProcessParam *param) {
-  SceUID fddst = sceIoOpen(dst_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
-  if (fddst < 0)
-    return fddst;
+  StagedFile *dst = malloc(sizeof(StagedFile));
+  if (!dst)
+    return VITASHELL_ERROR_NO_MEMORY;
+
+  int res = stagedFileOpen(dst, dst_path, extract_stage_mode);
+  if (res < 0) {
+    free(dst);
+    return res;
+  }
 
   while (1) {
     int read = archive_read_data(archive, buf, TRANSFER_SIZE);
 
     if (read < 0) {
-      sceIoClose(fddst);
-      sceIoRemove(dst_path);
-      return read;
+      res = read;
+      goto FAIL;
     }
 
     if (read == 0)
       break;
 
-    int res = writeFully(fddst, buf, read);
-
-    if (res < 0) {
-      sceIoClose(fddst);
-      sceIoRemove(dst_path);
-      return res;
-    }
+    res = stagedFileWrite(dst, buf, read);
+    if (res < 0)
+      goto FAIL;
 
     if (param) {
       if (param->value)
@@ -1156,20 +1288,20 @@ static int writeArchiveEntry(struct archive *archive, const char *dst_path, void
         param->SetProgress(param->value ? *param->value : 0, param->max);
 
       if (param->cancelHandler && param->cancelHandler()) {
-        sceIoClose(fddst);
-        sceIoRemove(dst_path);
-        return 0;
+        res = 0;
+        goto FAIL;
       }
     }
   }
 
-  int res = sceIoClose(fddst);
-  if (res < 0) {
-    sceIoRemove(dst_path);
-    return res;
-  }
+  res = stagedFileCommit(dst, -1);
+  free(dst);
+  return res < 0 ? res : 1;
 
-  return 1;
+FAIL:
+  stagedFileAbort(dst);
+  free(dst);
+  return res;
 }
 
 /*
@@ -1186,18 +1318,29 @@ static int writeArchiveEntry(struct archive *archive, const char *dst_path, void
 
   Errors: the writer records the first open/write/close error; the extracting thread polls
   it between blocks, stops, and the error is returned once the queue is drained. A file
-  whose open, write or close failed, or that was aborted, is removed, so no incomplete
-  file is left looking complete. Every OPEN is followed by a CLOSE or ABORT, and EXIT
-  is always queued, so the writer never waits on a producer that has given up.
+  whose open, write or close failed, or that was aborted, is not published (its temporary
+  file is removed), so no incomplete file is left looking complete. Every OPEN is followed
+  by a CLOSE or ABORT, and EXIT is always queued, so the writer never waits on a producer
+  that has given up.
+
+  Queue failures: every semaphore wait and signal is checked. The first failure on either
+  side marks the writer failed and signals every semaphore once, so a peer blocked on any of
+  them wakes up, sees the mark and stops; neither side touches the queue after that. The
+  writer deletes itself (sceKernelExitDeleteThread); its last access to the shared state is
+  setting `exited`. The producer frees buffers and semaphores only after the thread is
+  proven finished: sceKernelWaitThreadEnd() succeeded or `exited` is set. Otherwise
+  (a failed or timed-out wait) everything is kept, the error is
+  VITASHELL_ERROR_WRITER_UNSETTLED and no further extraction starts until restart.
 */
 #define WRITER_BUFFERS  4
 #define WRITER_COMMANDS 64
+#define WRITER_EXIT_TIMEOUT_US (5 * 1000 * 1000) // wait for a writer after a queue failure
 
 enum {
-  WRITER_OPEN,   // path: file to create (writer frees it)
+  WRITER_OPEN,   // path: file to create (writer frees it), buf: staging mode
   WRITER_WRITE,  // buf/len: write and release the buffer (len 0: only release)
-  WRITER_CLOSE,  // close the current file (removed if its open, a write or the close failed)
-  WRITER_ABORT,  // close and remove the current file (cancel / read error)
+  WRITER_CLOSE,  // close and publish the current file (not if its open, a write or the close failed)
+  WRITER_ABORT,  // close the current file without publishing it (cancel / read error)
   WRITER_EXIT,
 };
 
@@ -1216,9 +1359,13 @@ typedef struct {
   WriterCommand cmds[WRITER_COMMANDS];
   int cmd_head; // next slot the producer fills
   int cmd_tail; // next slot the writer takes
+  int pushed;   // commands queued (producer only)
+  int taken;    // commands taken (writer only)
   void *bufs[WRITER_BUFFERS];
   int buf_next;
-  int error; // first error the writer hit, 0 if none: only through writerGetError/SetError
+  int error;  // first error the writer hit, 0 if none: only through writerGetError/SetError
+  int failed; // a queue operation failed or the writer stopped early: no further queue progress
+  int exited; // set by the writer after its last access to this structure
 } AsyncWriter;
 
 // The writer thread sets the error while the producer polls it, so both use atomic
@@ -1232,88 +1379,164 @@ static void writerSetError(AsyncWriter *w, int error) {
   __atomic_compare_exchange_n(&w->error, &none, error, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
+static int writerFailed(AsyncWriter *w) {
+  return __atomic_load_n(&w->failed, __ATOMIC_ACQUIRE);
+}
+
+// First queue failure: record it and wake whichever side is blocked
+static void writerFail(AsyncWriter *w, int error) {
+  writerSetError(w, error < 0 ? error : VITASHELL_ERROR_INTERNAL);
+  if (__atomic_exchange_n(&w->failed, 1, __ATOMIC_ACQ_REL) == 0) {
+    sceKernelSignalSema(w->cmd_used, 1);
+    sceKernelSignalSema(w->cmd_free, 1);
+    sceKernelSignalSema(w->buf_free, 1);
+  }
+}
+
 static int writer_thread(SceSize args, void *argp) {
   AsyncWriter *w = *(AsyncWriter **)argp;
-  SceUID fd = -1;
+  StagedFile file;
+  int open = 0;
   char *path = NULL;
   int file_failed = 0;
+  int exit_cmd = 0;
+
+  file.fd = -1;
 
   while (1) {
-    sceKernelWaitSema(w->cmd_used, 1, NULL);
+    int res = sceKernelWaitSema(w->cmd_used, 1, NULL);
+    if (res < 0) {
+      writerFail(w, res);
+      break;
+    }
+    if (writerFailed(w))
+      break;
+
     WriterCommand cmd = w->cmds[w->cmd_tail];
     w->cmd_tail = (w->cmd_tail + 1) % WRITER_COMMANDS;
-    sceKernelSignalSema(w->cmd_free, 1);
+    w->taken++;
 
-    if (cmd.type == WRITER_EXIT)
+    res = sceKernelSignalSema(w->cmd_free, 1);
+    if (res < 0) {
+      if (cmd.type == WRITER_OPEN)
+        free(cmd.path);
+      writerFail(w, res);
       break;
+    }
+
+    if (cmd.type == WRITER_EXIT) {
+      exit_cmd = 1;
+      break;
+    }
 
     switch (cmd.type) {
       case WRITER_OPEN:
+        free(path);
         path = cmd.path;
         file_failed = 0;
+        open = 0;
         // After an error nothing new is created; the producer is about to stop
         if (writerGetError(w) == 0) {
-          fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
-          if (fd < 0) {
-            writerSetError(w, fd);
-            fd = -1;
-          }
+          res = stagedFileOpen(&file, path, cmd.buf);
+          if (res < 0)
+            writerSetError(w, res);
+          else
+            open = 1;
         }
         break;
 
       case WRITER_WRITE:
-        if (fd >= 0 && cmd.len > 0 && !file_failed) {
-          int res = writeFully(fd, w->bufs[cmd.buf], cmd.len);
+        if (open && cmd.len > 0 && !file_failed) {
+          res = stagedFileWrite(&file, w->bufs[cmd.buf], cmd.len);
           if (res < 0) {
             writerSetError(w, res);
             file_failed = 1;
           }
         }
-        sceKernelSignalSema(w->buf_free, 1);
+        res = sceKernelSignalSema(w->buf_free, 1);
+        if (res < 0)
+          writerFail(w, res);
         break;
 
       case WRITER_CLOSE:
       case WRITER_ABORT:
-        if (fd >= 0) {
-          int res = sceIoClose(fd);
-          fd = -1;
-          if (res < 0 && !file_failed && cmd.type == WRITER_CLOSE) {
-            writerSetError(w, res);
-            file_failed = 1;
+        if (open) {
+          if (cmd.type == WRITER_ABORT || file_failed) {
+            stagedFileAbort(&file);
+          } else {
+            res = stagedFileCommit(&file, -1);
+            if (res < 0)
+              writerSetError(w, res);
           }
-          if (cmd.type == WRITER_ABORT || file_failed)
-            sceIoRemove(path);
+          open = 0;
         }
         free(path);
         path = NULL;
         break;
     }
+
+    if (writerFailed(w))
+      break;
   }
 
-  // Not reached with a well-behaved producer: a file still open here is incomplete
-  if (fd >= 0) {
-    sceIoClose(fd);
-    sceIoRemove(path);
+  // A file still open here is incomplete (queue failure or EXIT without CLOSE): not published
+  if (open) {
+    stagedFileAbort(&file);
     writerSetError(w, VITASHELL_ERROR_INTERNAL);
   }
+  if (!exit_cmd)
+    writerFail(w, VITASHELL_ERROR_INTERNAL);
+
+  // Last access to the shared state: the producer may free it from here on
+  __atomic_store_n(&w->exited, 1, __ATOMIC_RELEASE);
   free(path);
 
   return sceKernelExitDeleteThread(0);
 }
 
-static void writerPush(AsyncWriter *w, int type, char *path, int buf, int len) {
-  sceKernelWaitSema(w->cmd_free, 1, NULL);
+// Returns 0, or a negative error if the queue has failed (nothing was queued)
+static int writerPush(AsyncWriter *w, int type, char *path, int buf, int len) {
+  if (writerFailed(w))
+    return writerGetError(w) < 0 ? writerGetError(w) : VITASHELL_ERROR_INTERNAL;
+
+  int res = sceKernelWaitSema(w->cmd_free, 1, NULL);
+  if (res < 0) {
+    writerFail(w, res);
+    return res;
+  }
+  if (writerFailed(w))
+    return writerGetError(w) < 0 ? writerGetError(w) : VITASHELL_ERROR_INTERNAL;
+
   WriterCommand *cmd = &w->cmds[w->cmd_head];
   cmd->type = type;
   cmd->path = path;
   cmd->buf = buf;
   cmd->len = len;
   w->cmd_head = (w->cmd_head + 1) % WRITER_COMMANDS;
-  sceKernelSignalSema(w->cmd_used, 1);
+  w->pushed++;
+
+  res = sceKernelSignalSema(w->cmd_used, 1);
+  if (res < 0) {
+    writerFail(w, res);
+    return res;
+  }
+
+  return 0;
 }
 
+// Returns the next buffer, or a negative error if the queue has failed
 static int writerGetBuffer(AsyncWriter *w) {
-  sceKernelWaitSema(w->buf_free, 1, NULL);
+  if (writerFailed(w))
+    return writerGetError(w) < 0 ? writerGetError(w) : VITASHELL_ERROR_INTERNAL;
+
+  int res = sceKernelWaitSema(w->buf_free, 1, NULL);
+  if (res < 0) {
+    writerFail(w, res);
+    return res;
+  }
+  if (writerFailed(w))
+    return writerGetError(w) < 0 ? writerGetError(w) : VITASHELL_ERROR_INTERNAL;
+
   int idx = w->buf_next;
   w->buf_next = (w->buf_next + 1) % WRITER_BUFFERS;
   return idx;
@@ -1365,10 +1588,28 @@ static AsyncWriter *writerStart() {
   return w;
 }
 
-// Drains the queue, stops the thread and returns the first write error (0 if none)
+// Drains the queue, stops the thread and returns the first write error (0 if none). The
+// shared state is freed only once the writer is proven finished (see above).
 static int writerFinish(AsyncWriter *w) {
   writerPush(w, WRITER_EXIT, NULL, 0, 0);
-  sceKernelWaitThreadEnd(w->thid, NULL, NULL);
+
+  // After a queue failure the writer may be unable to wake: bound the wait
+  SceUInt timeout = WRITER_EXIT_TIMEOUT_US;
+  int wait = sceKernelWaitThreadEnd(w->thid, NULL, writerFailed(w) ? &timeout : NULL);
+  if (wait < 0 && !__atomic_load_n(&w->exited, __ATOMIC_ACQUIRE)) {
+    writer_unsettled = w; // kept: the writer may still use it
+    return VITASHELL_ERROR_WRITER_UNSETTLED;
+  }
+
+  // Paths of OPEN commands the writer never took
+  while (w->taken < w->pushed) {
+    WriterCommand *cmd = &w->cmds[w->cmd_tail];
+    if (cmd->type == WRITER_OPEN)
+      free(cmd->path);
+    w->cmd_tail = (w->cmd_tail + 1) % WRITER_COMMANDS;
+    w->taken++;
+  }
+
   int error = writerGetError(w);
   writerFree(w);
   return error;
@@ -1381,10 +1622,14 @@ static int writeArchiveEntryAsync(struct archive *archive, const char *dst_path,
     return VITASHELL_ERROR_NO_MEMORY;
   strcpy(path, dst_path);
 
-  writerPush(w, WRITER_OPEN, path, 0, 0);
+  int res = writerPush(w, WRITER_OPEN, path, extract_stage_mode, 0);
+  if (res < 0) {
+    free(path);
+    return res;
+  }
 
   while (1) {
-    // Open, write or close failed in the writer (it removes the file itself)
+    // Open, write or close failed in the writer (it removes its own file)
     int error = writerGetError(w);
     if (error) {
       writerPush(w, WRITER_CLOSE, NULL, 0, 0);
@@ -1392,10 +1637,15 @@ static int writeArchiveEntryAsync(struct archive *archive, const char *dst_path,
     }
 
     int idx = writerGetBuffer(w);
+    if (idx < 0)
+      return idx;
+
     int read = archive_read_data(archive, w->bufs[idx], TRANSFER_SIZE);
 
     if (read <= 0) {
-      writerPush(w, WRITER_WRITE, NULL, idx, 0); // release the buffer
+      res = writerPush(w, WRITER_WRITE, NULL, idx, 0); // release the buffer
+      if (res < 0)
+        return res;
       if (read < 0) {
         writerPush(w, WRITER_ABORT, NULL, 0, 0);
         return read;
@@ -1403,7 +1653,9 @@ static int writeArchiveEntryAsync(struct archive *archive, const char *dst_path,
       break;
     }
 
-    writerPush(w, WRITER_WRITE, NULL, idx, read);
+    res = writerPush(w, WRITER_WRITE, NULL, idx, read);
+    if (res < 0)
+      return res;
 
     if (param) {
       if (param->value)
@@ -1419,8 +1671,8 @@ static int writeArchiveEntryAsync(struct archive *archive, const char *dst_path,
     }
   }
 
-  writerPush(w, WRITER_CLOSE, NULL, 0, 0);
-  return 1;
+  res = writerPush(w, WRITER_CLOSE, NULL, 0, 0);
+  return res < 0 ? res : 1;
 }
 
 static int extractPendingNodes(int pending, FileProcessParam *param) {
@@ -1472,7 +1724,7 @@ static int extractPendingNodes(int pending, FileProcessParam *param) {
   if (writer) {
     // A write or close can still fail after the last block was queued
     int error = writerFinish(writer);
-    if (error < 0 && ret > 0)
+    if (error < 0 && (ret > 0 || error == (int)VITASHELL_ERROR_WRITER_UNSETTLED))
       ret = error;
   }
 
@@ -1489,13 +1741,14 @@ static int extractRemainingNodes(ArchiveFileNode *dir, const char *src_path, Fil
     if (!is_dir && !curr->extract_dst)
       continue;
 
-    char *new_src_path = malloc(strlen(src_path) + strlen(curr->name) + 2);
+    char *new_src_path = malloc(MAX_PATH_LENGTH);
     if (!new_src_path)
       return VITASHELL_ERROR_NO_MEMORY;
-    sprintf(new_src_path, "%s%s%s", src_path, curr->name, is_dir ? "/" : "");
+    int ret = joinExtractPath(new_src_path, src_path, curr->name, is_dir);
 
-    int ret;
-    if (is_dir) {
+    if (ret < 0) {
+      // Not reached: the name fitted when the node was prepared
+    } else if (is_dir) {
       ret = extractRemainingNodes(curr, new_src_path, param);
     } else {
       ret = extractArchiveFile(new_src_path, curr->extract_dst, param);
@@ -1513,27 +1766,49 @@ static int extractRemainingNodes(ArchiveFileNode *dir, const char *src_path, Fil
 }
 
 int extractArchivePath(const char *src_path, const char *dst_path, FileProcessParam *param) {
+  int mode = fresh_destination[0] && strcasecmp(fresh_destination, dst_path) == 0 ?
+             STAGE_DIRECT_OWNED : STAGE_ALWAYS;
+  fresh_destination[0] = '\0';
+
   if (is_psarc)
     return extractPsarcPath(src_path, dst_path, param);
+
+  if (__atomic_load_n(&writer_unsettled, __ATOMIC_ACQUIRE))
+    return VITASHELL_ERROR_WRITER_UNSETTLED;
 
   ArchiveFileNode *node = findArchiveNode(archiveRelativePath(src_path));
   if (!node)
     return VITASHELL_ERROR_ILLEGAL_ADDR;
 
-  if (!SCE_S_ISDIR(node->stat.st_mode))
-    return extractArchiveFile(src_path, dst_path, param);
-
   char src_dir[MAX_PATH_LENGTH];
   char dst_dir[MAX_PATH_LENGTH];
-  strncpy(src_dir, src_path, MAX_PATH_LENGTH - 2);
-  src_dir[MAX_PATH_LENGTH - 2] = '\0';
-  strncpy(dst_dir, dst_path, MAX_PATH_LENGTH - 2);
-  dst_dir[MAX_PATH_LENGTH - 2] = '\0';
-  addEndSlash(src_dir);
-  addEndSlash(dst_dir);
+  int is_dir = SCE_S_ISDIR(node->stat.st_mode);
+  int n = snprintf(dst_dir, sizeof(dst_dir), "%s", dst_path);
+  if (n < 0 || n >= MAX_PATH_LENGTH - 1)
+    return VITASHELL_ERROR_PATH_TOO_LONG;
+  n = snprintf(src_dir, sizeof(src_dir), "%s", src_path);
+  if (n < 0 || n >= MAX_PATH_LENGTH - 1)
+    return VITASHELL_ERROR_PATH_TOO_LONG;
+  if (is_dir) {
+    addEndSlash(src_dir);
+    addEndSlash(dst_dir);
+  }
+
+  // Nothing is written if a file and a folder of the same name would meet
+  int ret = checkExtractCollisions(node, dst_dir);
+  if (ret < 0)
+    return ret;
+
+  extract_stage_mode = mode;
+
+  if (!is_dir) {
+    ret = extractArchiveFile(src_path, dst_path, param);
+    extract_stage_mode = STAGE_ALWAYS;
+    return ret;
+  }
 
   int pending = 0;
-  int ret = prepareExtractNodes(node, dst_dir, param, &pending);
+  ret = prepareExtractNodes(node, dst_dir, param, &pending);
 
   if (ret > 0 && pending > 0)
     ret = extractPendingNodes(pending, param);
@@ -1542,6 +1817,7 @@ int extractArchivePath(const char *src_path, const char *dst_path, FileProcessPa
     ret = extractRemainingNodes(node, src_dir, param);
 
   clearExtractNodes(node);
+  extract_stage_mode = STAGE_ALWAYS;
 
   return ret;
 }
@@ -1676,6 +1952,7 @@ SceMode convert_stat_mode(mode_t mode) {
 }
 
 int archiveClose() {
+  fresh_destination[0] = '\0';
   int res = archiveCloseInternal();
   __atomic_store_n(&archive_busy, 0, __ATOMIC_RELEASE);
   return res;

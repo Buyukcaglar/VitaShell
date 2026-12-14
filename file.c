@@ -181,46 +181,102 @@ int getFileSha1(const char *file, uint8_t *pSha1Out, FileProcessParam *param) {
   return 1;
 }
 
+/*
+  Checked file operations.
+
+  Every folder enumeration treats a negative sceIoDread() result as an error (not as the end
+  of the folder), every allocation and joined path is checked, every read and close is
+  checked and writes go through staged publication (file.h), so a short or failed write, a
+  failed close or a cancellation never leaves a truncated destination or destroys an
+  existing one. Progress counts bytes the destination accepted.
+*/
+
+// path + "/" + name into out (MAX_PATH_LENGTH bytes); name "" gives path itself
+static int joinPath(char *out, const char *path, const char *name) {
+  int n;
+  if (!name[0])
+    n = snprintf(out, MAX_PATH_LENGTH, "%s", path);
+  else
+    n = snprintf(out, MAX_PATH_LENGTH, "%s%s%s", path, hasEndSlash(path) ? "" : "/", name);
+  if (n < 0 || n >= MAX_PATH_LENGTH)
+    return VITASHELL_ERROR_PATH_TOO_LONG;
+  return 0;
+}
+
+// sceIoGetstat() of a path that may end with a slash (folder entries do)
+static int statPath(const char *path, SceIoStat *stat) {
+  char p[MAX_PATH_LENGTH];
+  int n = snprintf(p, sizeof(p), "%s", path);
+  if (n < 0 || n >= (int)sizeof(p))
+    return VITASHELL_ERROR_PATH_TOO_LONG;
+  if (n > 1 && p[n - 1] == '/' && p[n - 2] != ':')
+    p[n - 1] = '\0';
+  memset(stat, 0, sizeof(SceIoStat));
+  return sceIoGetstat(p, stat);
+}
+
+// Adds to the progress. Returns 1 if the user cancelled.
+static int fileProgress(FileProcessParam *param, uint64_t add) {
+  if (!param)
+    return 0;
+
+  if (param->value)
+    (*param->value) += add;
+
+  if (param->SetProgress)
+    param->SetProgress(param->value ? *param->value : 0, param->max);
+
+  return param->cancelHandler && param->cancelHandler();
+}
+
 int getPathInfo(const char *path, uint64_t *size, uint32_t *folders,
                 uint32_t *files, int (* handler)(const char *path)) {
   SceUID dfd = sceIoDopen(path);
   if (dfd >= 0) {
-    int res = 0;
+    char *new_path = malloc(MAX_PATH_LENGTH);
+    if (!new_path) {
+      sceIoDclose(dfd);
+      return VITASHELL_ERROR_NO_MEMORY;
+    }
 
-    do {
+    int res = 0, ret = 1;
+
+    while (1) {
       SceIoDirent dir;
       memset(&dir, 0, sizeof(SceIoDirent));
 
       res = sceIoDread(dfd, &dir);
-      if (res > 0) {
-        char *new_path = malloc(strlen(path) + strlen(dir.d_name) + 2);
-        snprintf(new_path, MAX_PATH_LENGTH, "%s%s%s", path, hasEndSlash(path) ? "" : "/", dir.d_name);
+      if (res <= 0)
+        break;
 
-        if (handler && handler(new_path)) {
-          free(new_path);
-          continue;
-        }
+      ret = joinPath(new_path, path, dir.d_name);
+      if (ret < 0)
+        break;
+      ret = 1;
 
-        if (SCE_S_ISDIR(dir.d_stat.st_mode)) {
-          int ret = getPathInfo(new_path, size, folders, files, handler);
-          if (ret <= 0) {
-            free(new_path);
-            sceIoDclose(dfd);
-            return ret;
-          }
-        } else {
-          if (size)
-            (*size) += dir.d_stat.st_size;
+      if (handler && handler(new_path))
+        continue;
 
-          if (files)
-            (*files)++;
-        }
+      if (SCE_S_ISDIR(dir.d_stat.st_mode)) {
+        ret = getPathInfo(new_path, size, folders, files, handler);
+        if (ret <= 0)
+          break;
+      } else {
+        if (size)
+          (*size) += dir.d_stat.st_size;
 
-        free(new_path);
+        if (files)
+          (*files)++;
       }
-    } while (res > 0);
+    }
 
+    free(new_path);
     sceIoDclose(dfd);
+
+    if (res < 0)
+      return res; // An unreadable folder is an error, not its end
+    if (ret <= 0)
+      return ret;
 
     if (folders)
       (*folders)++;
@@ -249,349 +305,799 @@ int getPathInfo(const char *path, uint64_t *size, uint32_t *folders,
 int removePath(const char *path, FileProcessParam *param) {
   SceUID dfd = sceIoDopen(path);
   if (dfd >= 0) {
-    int res = 0;
+    char *new_path = malloc(MAX_PATH_LENGTH);
+    if (!new_path) {
+      sceIoDclose(dfd);
+      return VITASHELL_ERROR_NO_MEMORY;
+    }
 
-    do {
+    int res = 0, ret = 1;
+
+    while (1) {
       SceIoDirent dir;
       memset(&dir, 0, sizeof(SceIoDirent));
 
       res = sceIoDread(dfd, &dir);
-      if (res > 0) {
-        char *new_path = malloc(strlen(path) + strlen(dir.d_name) + 2);
-        snprintf(new_path, MAX_PATH_LENGTH, "%s%s%s", path, hasEndSlash(path) ? "" : "/", dir.d_name);
+      if (res <= 0)
+        break;
 
-        if (SCE_S_ISDIR(dir.d_stat.st_mode)) {
-          int ret = removePath(new_path, param);
-          if (ret <= 0) {
-            free(new_path);
-            sceIoDclose(dfd);
-            return ret;
-          }
-        } else {
-          int ret = sceIoRemove(new_path);
-          if (ret < 0) {
-            free(new_path);
-            sceIoDclose(dfd);
-            return ret;
-          }
+      ret = joinPath(new_path, path, dir.d_name);
+      if (ret < 0)
+        break;
 
-          if (param) {
-            if (param->value)
-              (*param->value)++;
+      if (SCE_S_ISDIR(dir.d_stat.st_mode)) {
+        ret = removePath(new_path, param);
+        if (ret <= 0)
+          break;
+      } else {
+        ret = sceIoRemove(new_path);
+        if (ret < 0)
+          break;
 
-            if (param->SetProgress)
-              param->SetProgress(param->value ? *param->value : 0, param->max);
-
-            if (param->cancelHandler && param->cancelHandler()) {
-              free(new_path);
-              sceIoDclose(dfd);
-              return 0;
-            }
-          }
+        ret = 1;
+        if (fileProgress(param, 1)) {
+          ret = 0;
+          break;
         }
-
-        free(new_path);
       }
-    } while (res > 0);
+    }
 
+    free(new_path);
     sceIoDclose(dfd);
 
-    int ret = sceIoRmdir(path);
+    if (res < 0)
+      return res;
+    if (ret <= 0)
+      return ret;
+
+    ret = sceIoRmdir(path);
     if (ret < 0)
       return ret;
 
-    if (param) {
-      if (param->value)
-        (*param->value)++;
-
-      if (param->SetProgress)
-        param->SetProgress(param->value ? *param->value : 0, param->max);
-
-      if (param->cancelHandler && param->cancelHandler()) {
-        return 0;
-      }
-    }
+    if (fileProgress(param, 1))
+      return 0;
   } else {
     int ret = sceIoRemove(path);
     if (ret < 0)
       return ret;
 
-    if (param) {
-      if (param->value)
-        (*param->value)++;
-
-      if (param->SetProgress)
-        param->SetProgress(param->value ? *param->value : 0, param->max);
-
-      if (param->cancelHandler && param->cancelHandler()) {
-        return 0;
-      }
-    }
+    if (fileProgress(param, 1))
+      return 0;
   }
 
   return 1;
 }
 
-int copyFile(const char *src_path, const char *dst_path, FileProcessParam *param) {
+static int checkSrcDst(const char *src_path, const char *dst_path) {
   // The source and destination paths are identical
-  if (strcasecmp(src_path, dst_path) == 0) {
+  if (strcasecmp(src_path, dst_path) == 0)
     return VITASHELL_ERROR_SRC_AND_DST_IDENTICAL;
-  }
 
   // The destination is a subfolder of the source folder
   int len = strlen(src_path);
-  if (strncasecmp(src_path, dst_path, len) == 0 && (dst_path[len] == '/' || dst_path[len - 1] == '/')) {
+  if (strncasecmp(src_path, dst_path, len) == 0 && (dst_path[len] == '/' || dst_path[len - 1] == '/'))
     return VITASHELL_ERROR_DST_IS_SUBFOLDER_OF_SRC;
+
+  return 0;
+}
+
+/*
+  Collision check before anything is written: every source entry whose destination already
+  exists must be of the same type (a file over a file is replaced, a folder into a folder is
+  merged). A file and a folder of the same name are rejected here, not halfway through.
+*/
+static int checkCopyCollisions(const char *src_path, const char *dst_path) {
+  SceIoStat src_stat, dst_stat;
+
+  int res = statPath(src_path, &src_stat);
+  if (res < 0)
+    return res;
+
+  res = statPath(dst_path, &dst_stat);
+  if (res == (int)SCE_ERROR_ERRNO_ENOENT)
+    return 1; // Nothing below it exists either
+  if (res < 0)
+    return res;
+
+  int src_is_dir = SCE_S_ISDIR(src_stat.st_mode);
+  if (src_is_dir != SCE_S_ISDIR(dst_stat.st_mode))
+    return VITASHELL_ERROR_DST_COLLISION;
+
+  if (!src_is_dir)
+    return 1;
+
+  SceUID dfd = sceIoDopen(src_path);
+  if (dfd < 0)
+    return dfd;
+
+  char *new_src_path = malloc(MAX_PATH_LENGTH);
+  char *new_dst_path = malloc(MAX_PATH_LENGTH);
+  int ret = 1;
+
+  if (!new_src_path || !new_dst_path)
+    ret = VITASHELL_ERROR_NO_MEMORY;
+
+  while (ret > 0) {
+    SceIoDirent dir;
+    memset(&dir, 0, sizeof(SceIoDirent));
+
+    res = sceIoDread(dfd, &dir);
+    if (res < 0)
+      ret = res;
+    if (res <= 0)
+      break;
+
+    ret = joinPath(new_src_path, src_path, dir.d_name);
+    if (ret >= 0)
+      ret = joinPath(new_dst_path, dst_path, dir.d_name);
+    if (ret >= 0)
+      ret = checkCopyCollisions(new_src_path, new_dst_path);
   }
 
+  free(new_dst_path);
+  free(new_src_path);
+  sceIoDclose(dfd);
+
+  return ret;
+}
+
+// Copies one file through staged publication. sha1/size_out (optional) describe the bytes
+// that were read and accepted. The source must keep the size it had when it was opened.
+static int copyFileChecked(const char *src_path, const char *dst_path, FileProcessParam *param,
+                           uint8_t *sha1, SceOff *size_out) {
   SceUID fdsrc = sceIoOpen(src_path, SCE_O_RDONLY, 0);
   if (fdsrc < 0)
     return fdsrc;
 
-  SceUID fddst = sceIoOpen(dst_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
-  if (fddst < 0) {
+  SceIoStat stat;
+  memset(&stat, 0, sizeof(SceIoStat));
+  int res = sceIoGetstatByFd(fdsrc, &stat);
+  if (res < 0) {
     sceIoClose(fdsrc);
-    return fddst;
+    return res;
   }
 
   void *buf = memalign(4096, TRANSFER_SIZE);
+  if (!buf) {
+    sceIoClose(fdsrc);
+    return VITASHELL_ERROR_NO_MEMORY;
+  }
+
+  StagedFile *dst = malloc(sizeof(StagedFile));
+  if (!dst) {
+    free(buf);
+    sceIoClose(fdsrc);
+    return VITASHELL_ERROR_NO_MEMORY;
+  }
+
+  res = stagedFileOpen(dst, dst_path, STAGE_ALWAYS);
+  if (res < 0) {
+    free(dst);
+    free(buf);
+    sceIoClose(fdsrc);
+    return res;
+  }
+
+  SHA1_CTX ctx;
+  sha1_init(&ctx);
 
   while (1) {
     int read = sceIoRead(fdsrc, buf, TRANSFER_SIZE);
-
     if (read < 0) {
-      free(buf);
-
-      sceIoClose(fddst);
-      sceIoClose(fdsrc);
-
-      sceIoRemove(dst_path);
-
-      return read;
+      res = read;
+      goto FAIL;
     }
 
     if (read == 0)
       break;
 
-    int written = sceIoWrite(fddst, buf, read);
+    res = stagedFileWrite(dst, buf, read);
+    if (res < 0)
+      goto FAIL;
 
-    if (written < 0) {
-      free(buf);
+    sha1_update(&ctx, buf, read);
 
-      sceIoClose(fddst);
-      sceIoClose(fdsrc);
-
-      sceIoRemove(dst_path);
-
-      return written;
+    if (fileProgress(param, read)) {
+      res = 0;
+      goto FAIL;
     }
+  }
 
-    if (param) {
-      if (param->value)
-        (*param->value) += read;
+  // A file that grew or shrank while it was copied is not a copy of anything
+  if (dst->written != stat.st_size) {
+    res = VITASHELL_ERROR_SOURCE_CHANGED;
+    goto FAIL;
+  }
 
-      if (param->SetProgress)
-        param->SetProgress(param->value ? *param->value : 0, param->max);
+  // Inherit file stat (timestamps and mode only; a failure here loses no data)
+  sceIoChstatByFd(dst->fd, &stat, 0x3B);
 
-      if (param->cancelHandler && param->cancelHandler()) {
-        free(buf);
+  res = sceIoClose(fdsrc);
+  fdsrc = -1;
+  if (res < 0)
+    goto FAIL;
 
-        sceIoClose(fddst);
-        sceIoClose(fdsrc);
+  SceOff written = dst->written;
+  res = stagedFileCommit(dst, written);
+  free(dst);
+  free(buf);
+  if (res < 0)
+    return res;
 
-        sceIoRemove(dst_path);
+  if (sha1)
+    sha1_final(&ctx, sha1);
+  if (size_out)
+    *size_out = written;
 
-        return 0;
-      }
+  return 1;
+
+FAIL:
+  stagedFileAbort(dst);
+  free(dst);
+  free(buf);
+  if (fdsrc >= 0)
+    sceIoClose(fdsrc);
+  return res;
+}
+
+// SHA-1 and size of a file, every read checked
+static int hashFile(const char *path, uint8_t *sha1, SceOff *size) {
+  SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+  if (fd < 0)
+    return fd;
+
+  void *buf = memalign(4096, TRANSFER_SIZE);
+  if (!buf) {
+    sceIoClose(fd);
+    return VITASHELL_ERROR_NO_MEMORY;
+  }
+
+  SHA1_CTX ctx;
+  sha1_init(&ctx);
+  *size = 0;
+
+  int res = 0;
+  while (1) {
+    int read = sceIoRead(fd, buf, TRANSFER_SIZE);
+    if (read <= 0) {
+      res = read;
+      break;
     }
+    sha1_update(&ctx, buf, read);
+    *size += read;
   }
 
   free(buf);
+  int close_res = sceIoClose(fd);
+  if (res < 0)
+    return res;
+  if (close_res < 0)
+    return close_res;
 
-  // Inherit file stat
+  sha1_final(&ctx, sha1);
+  return 0;
+}
+
+int copyFile(const char *src_path, const char *dst_path, FileProcessParam *param) {
+  int res = checkSrcDst(src_path, dst_path);
+  if (res < 0)
+    return res;
+
+  res = checkCopyCollisions(src_path, dst_path);
+  if (res < 0)
+    return res;
+
+  return copyFileChecked(src_path, dst_path, param, NULL, NULL);
+}
+
+// Creates dst_path as a folder, or accepts an existing folder (never a file of that name)
+static int makeFolderLike(const char *dst_path, SceIoStat *stat) {
+  int ret = sceIoMkdir(dst_path, stat->st_mode & 0xFFF);
+  if (ret == (int)SCE_ERROR_ERRNO_EEXIST) {
+    SceIoStat dst_stat;
+    ret = statPath(dst_path, &dst_stat);
+    if (ret < 0)
+      return ret;
+    if (!SCE_S_ISDIR(dst_stat.st_mode))
+      return VITASHELL_ERROR_DST_COLLISION;
+    sceIoChstat(dst_path, stat, 0x3B);
+    return 0;
+  }
+
+  return ret;
+}
+
+static int copyPathChecked(const char *src_path, const char *dst_path, FileProcessParam *param) {
+  SceUID dfd = sceIoDopen(src_path);
+  if (dfd < 0)
+    return copyFileChecked(src_path, dst_path, param, NULL, NULL);
+
+  // Folder mode and times (by path: a folder descriptor does not reliably give them)
   SceIoStat stat;
-  memset(&stat, 0, sizeof(SceIoStat));
-  sceIoGetstatByFd(fdsrc, &stat);
-  sceIoChstatByFd(fddst, &stat, 0x3B);
+  int ret = statPath(src_path, &stat);
+  if (ret < 0) {
+    sceIoDclose(dfd);
+    return ret;
+  }
 
-  sceIoClose(fddst);
-  sceIoClose(fdsrc);
+  stat.st_mode |= SCE_S_IWUSR;
 
-  return 1;
+  ret = makeFolderLike(dst_path, &stat);
+  if (ret < 0) {
+    sceIoDclose(dfd);
+    return ret;
+  }
+
+  if (fileProgress(param, DIRECTORY_SIZE)) {
+    sceIoDclose(dfd);
+    return 0;
+  }
+
+  char *new_src_path = malloc(MAX_PATH_LENGTH);
+  char *new_dst_path = malloc(MAX_PATH_LENGTH);
+  ret = (new_src_path && new_dst_path) ? 1 : VITASHELL_ERROR_NO_MEMORY;
+
+  while (ret > 0) {
+    SceIoDirent dir;
+    memset(&dir, 0, sizeof(SceIoDirent));
+
+    int res = sceIoDread(dfd, &dir);
+    if (res < 0)
+      ret = res; // An unreadable folder is an error, not its end
+    if (res <= 0)
+      break;
+
+    ret = joinPath(new_src_path, src_path, dir.d_name);
+    if (ret >= 0)
+      ret = joinPath(new_dst_path, dst_path, dir.d_name);
+    if (ret < 0)
+      break;
+
+    if (SCE_S_ISDIR(dir.d_stat.st_mode))
+      ret = copyPathChecked(new_src_path, new_dst_path, param);
+    else
+      ret = copyFileChecked(new_src_path, new_dst_path, param, NULL, NULL);
+  }
+
+  free(new_dst_path);
+  free(new_src_path);
+  sceIoDclose(dfd);
+
+  return ret;
 }
 
 int copyPath(const char *src_path, const char *dst_path, FileProcessParam *param) {
-  // The source and destination paths are identical
-  if (strcasecmp(src_path, dst_path) == 0) {
-    return VITASHELL_ERROR_SRC_AND_DST_IDENTICAL;
+  int res = checkSrcDst(src_path, dst_path);
+  if (res < 0)
+    return res;
+
+  res = checkCopyCollisions(src_path, dst_path);
+  if (res < 0)
+    return res;
+
+  return copyPathChecked(src_path, dst_path, param);
+}
+
+// Names in a folder, read completely before anything in it changes
+typedef struct {
+  char **names;
+  int *is_dir;
+  int count, capacity;
+} NameList;
+
+static void nameListFree(NameList *list) {
+  int i;
+  for (i = 0; i < list->count; i++)
+    free(list->names[i]);
+  free(list->names);
+  free(list->is_dir);
+  memset(list, 0, sizeof(NameList));
+}
+
+static int nameListAdd(NameList *list, const char *name, int is_dir) {
+  if (list->count == list->capacity) {
+    int capacity = list->capacity ? list->capacity * 2 : 32;
+    char **names = realloc(list->names, capacity * sizeof(char *));
+    if (!names)
+      return VITASHELL_ERROR_NO_MEMORY;
+    list->names = names;
+    int *dirs = realloc(list->is_dir, capacity * sizeof(int));
+    if (!dirs)
+      return VITASHELL_ERROR_NO_MEMORY;
+    list->is_dir = dirs;
+    list->capacity = capacity;
   }
 
-  // The destination is a subfolder of the source folder
-  int len = strlen(src_path);
-  if (strncasecmp(src_path, dst_path, len) == 0 && (dst_path[len] == '/' || dst_path[len - 1] == '/')) {
-    return VITASHELL_ERROR_DST_IS_SUBFOLDER_OF_SRC;
+  char *copy = malloc(strlen(name) + 1);
+  if (!copy)
+    return VITASHELL_ERROR_NO_MEMORY;
+  strcpy(copy, name);
+
+  list->names[list->count] = copy;
+  list->is_dir[list->count] = is_dir;
+  list->count++;
+  return 0;
+}
+
+static int readFolderNames(const char *path, NameList *list) {
+  memset(list, 0, sizeof(NameList));
+
+  SceUID dfd = sceIoDopen(path);
+  if (dfd < 0)
+    return dfd;
+
+  int ret = 0;
+  while (1) {
+    SceIoDirent dir;
+    memset(&dir, 0, sizeof(SceIoDirent));
+
+    int res = sceIoDread(dfd, &dir);
+    if (res < 0)
+      ret = res;
+    if (res <= 0)
+      break;
+
+    ret = nameListAdd(list, dir.d_name, SCE_S_ISDIR(dir.d_stat.st_mode));
+    if (ret < 0)
+      break;
   }
 
-  SceUID dfd = sceIoDopen(src_path);
-  if (dfd >= 0) {
-    SceIoStat stat;
-    memset(&stat, 0, sizeof(SceIoStat));
-    sceIoGetstatByFd(dfd, &stat);
+  sceIoDclose(dfd);
 
-    stat.st_mode |= SCE_S_IWUSR;
+  if (ret < 0)
+    nameListFree(list);
+  return ret;
+}
 
-    int ret = sceIoMkdir(dst_path, stat.st_mode & 0xFFF);
-    if (ret < 0 && ret != SCE_ERROR_ERRNO_EEXIST) {
-      sceIoDclose(dfd);
-      return ret;
-    }
+/*
+  Move on one partition: rename. With MOVE_REPLACE an existing file is replaced through a
+  backup rename (fileReplaceByRename: the old file is never removed before the new one is in
+  place). With MOVE_INTEGRATE an existing folder receives the source's children; the source
+  folder is removed last, and if that fails (for example a new child appeared) the result is
+  VITASHELL_ERROR_MOVE_PARTIAL_REMOVAL. Any other rename error is returned as is.
+*/
+int movePath(const char *src_path, const char *dst_path, int flags, FileProcessParam *param) {
+  int res = checkSrcDst(src_path, dst_path);
+  if (res < 0)
+    return res;
 
-    if (ret == SCE_ERROR_ERRNO_EEXIST) {
-      sceIoChstat(dst_path, &stat, 0x3B);
-    }
+  res = sceIoRename(src_path, dst_path);
+  if (res >= 0)
+    return 1;
 
-    if (param) {
-      if (param->value)
-        (*param->value) += DIRECTORY_SIZE;
+  if (res != (int)SCE_ERROR_ERRNO_EEXIST || !(flags & (MOVE_INTEGRATE | MOVE_REPLACE)))
+    return res;
 
-      if (param->SetProgress)
-        param->SetProgress(param->value ? *param->value : 0, param->max);
+  // Src stat
+  SceIoStat src_stat;
+  res = statPath(src_path, &src_stat);
+  if (res < 0)
+    return res;
 
-      if (param->cancelHandler && param->cancelHandler()) {
-        sceIoDclose(dfd);
-        return 0;
-      }
-    }
+  // Dst stat
+  SceIoStat dst_stat;
+  res = statPath(dst_path, &dst_stat);
+  if (res < 0)
+    return res;
 
-    int res = 0;
+  // Is dir
+  int src_is_dir = SCE_S_ISDIR(src_stat.st_mode);
+  int dst_is_dir = SCE_S_ISDIR(dst_stat.st_mode);
 
-    do {
-      SceIoDirent dir;
-      memset(&dir, 0, sizeof(SceIoDirent));
+  // One of them is a file and the other a directory, no replacement or integration possible
+  if (src_is_dir != dst_is_dir)
+    return VITASHELL_ERROR_INVALID_TYPE;
 
-      res = sceIoDread(dfd, &dir);
-      if (res > 0) {
-        char *new_src_path = malloc(strlen(src_path) + strlen(dir.d_name) + 2);
-        snprintf(new_src_path, MAX_PATH_LENGTH, "%s%s%s", src_path, hasEndSlash(src_path) ? "" : "/", dir.d_name);
+  // Replace file
+  if (!src_is_dir) {
+    if (!(flags & MOVE_REPLACE))
+      return SCE_ERROR_ERRNO_EEXIST;
 
-        char *new_dst_path = malloc(strlen(dst_path) + strlen(dir.d_name) + 2);
-        snprintf(new_dst_path, MAX_PATH_LENGTH, "%s%s%s", dst_path, hasEndSlash(dst_path) ? "" : "/", dir.d_name);
-
-        int ret = 0;
-
-        if (SCE_S_ISDIR(dir.d_stat.st_mode)) {
-          ret = copyPath(new_src_path, new_dst_path, param);
-        } else {
-          ret = copyFile(new_src_path, new_dst_path, param);
-        }
-
-        free(new_dst_path);
-        free(new_src_path);
-
-        if (ret <= 0) {
-          sceIoDclose(dfd);
-          return ret;
-        }
-      }
-    } while (res > 0);
-
-    sceIoDclose(dfd);
-  } else {
-    return copyFile(src_path, dst_path, param);
+    res = fileReplaceByRename(src_path, dst_path, 0);
+    return res < 0 ? res : 1;
   }
+
+  // Integrate directory
+  if (!(flags & MOVE_INTEGRATE))
+    return SCE_ERROR_ERRNO_EEXIST;
+
+  NameList list;
+  res = readFolderNames(src_path, &list);
+  if (res < 0)
+    return res;
+
+  char *new_src_path = malloc(MAX_PATH_LENGTH);
+  char *new_dst_path = malloc(MAX_PATH_LENGTH);
+  int ret = (new_src_path && new_dst_path) ? 1 : VITASHELL_ERROR_NO_MEMORY;
+
+  int i;
+  for (i = 0; ret > 0 && i < list.count; i++) {
+    ret = joinPath(new_src_path, src_path, list.names[i]);
+    if (ret >= 0)
+      ret = joinPath(new_dst_path, dst_path, list.names[i]);
+    if (ret >= 0)
+      ret = movePath(new_src_path, new_dst_path, flags, param); // Recursive move
+  }
+
+  free(new_dst_path);
+  free(new_src_path);
+  nameListFree(&list);
+
+  if (ret <= 0)
+    return ret;
+
+  // Integrated, now remove this directory
+  if (sceIoRmdir(src_path) < 0)
+    return VITASHELL_ERROR_MOVE_PARTIAL_REMOVAL;
 
   return 1;
 }
 
-int movePath(const char *src_path, const char *dst_path, int flags, FileProcessParam *param) {
-  // The source and destination paths are identical
-  if (strcasecmp(src_path, dst_path) == 0) {
-    return VITASHELL_ERROR_SRC_AND_DST_IDENTICAL;
+/*
+  Move between partitions: copy, verify, then remove only verified originals.
+
+  1. The source tree is recorded completely (folders, including empty ones, and files);
+     an unreadable folder, a failed allocation or a path that does not fit is an error.
+  2. Collisions are checked before anything is written (checkCopyCollisions).
+  3. Folders are created and files copied through staged publication; the SHA-1 and size
+     of every file's accepted bytes are recorded.
+  4. Every destination entry is checked: folders exist, files have the recorded size and
+     SHA-1.
+  5. The source is recorded again and must be exactly the same set of entries, every file
+     with the same size and SHA-1. A new, missing or changed entry stops the move with both
+     sides kept (VITASHELL_ERROR_SOURCE_CHANGED).
+  6. Only the recorded files are removed, then the recorded folders, deepest first. A
+     folder that cannot be removed (for example because a child appeared after step 5) or
+     any other removal failure stops with VITASHELL_ERROR_MOVE_PARTIAL_REMOVAL: every
+     remaining original is kept, and the destination is complete.
+  Cancellation is honoured until removal starts; the source is then complete.
+*/
+typedef struct {
+  char *rel;
+  int is_dir;
+  SceOff size;
+  uint8_t sha1[20];
+} MoveEntry;
+
+typedef struct {
+  MoveEntry *entries;
+  int count, capacity;
+} MoveManifest;
+
+static void manifestFree(MoveManifest *m) {
+  int i;
+  for (i = 0; i < m->count; i++)
+    free(m->entries[i].rel);
+  free(m->entries);
+  memset(m, 0, sizeof(MoveManifest));
+}
+
+static int manifestAdd(MoveManifest *m, const char *rel, int is_dir) {
+  if (m->count == m->capacity) {
+    int capacity = m->capacity ? m->capacity * 2 : 64;
+    MoveEntry *entries = realloc(m->entries, capacity * sizeof(MoveEntry));
+    if (!entries)
+      return VITASHELL_ERROR_NO_MEMORY;
+    m->entries = entries;
+    m->capacity = capacity;
   }
 
-  // The destination is a subfolder of the source folder
-  int len = strlen(src_path);
-  if (strncasecmp(src_path, dst_path, len) == 0 && (dst_path[len] == '/' || dst_path[len - 1] == '/')) {
-    return VITASHELL_ERROR_DST_IS_SUBFOLDER_OF_SRC;
+  MoveEntry *e = &m->entries[m->count];
+  memset(e, 0, sizeof(MoveEntry));
+  e->rel = malloc(strlen(rel) + 1);
+  if (!e->rel)
+    return VITASHELL_ERROR_NO_MEMORY;
+  strcpy(e->rel, rel);
+  e->is_dir = is_dir;
+  m->count++;
+  return 0;
+}
+
+// Records root/rel and, for a folder, everything below it (pre-order: parents first)
+static int manifestScan(MoveManifest *m, const char *root, const char *rel, int is_dir) {
+  int res = manifestAdd(m, rel, is_dir);
+  if (res < 0 || !is_dir)
+    return res;
+
+  char *path = malloc(MAX_PATH_LENGTH);
+  char *child = malloc(MAX_PATH_LENGTH);
+  NameList list;
+  memset(&list, 0, sizeof(NameList));
+
+  res = (path && child) ? joinPath(path, root, rel) : VITASHELL_ERROR_NO_MEMORY;
+  if (res >= 0)
+    res = readFolderNames(path, &list);
+
+  int i;
+  for (i = 0; res >= 0 && i < list.count; i++) {
+    res = joinPath(child, rel, list.names[i]);
+    if (res >= 0 && !rel[0]) {
+      int n = snprintf(child, MAX_PATH_LENGTH, "%s", list.names[i]);
+      if (n < 0 || n >= MAX_PATH_LENGTH)
+        res = VITASHELL_ERROR_PATH_TOO_LONG;
+    }
+    if (res >= 0)
+      res = manifestScan(m, root, child, list.is_dir[i]);
   }
 
-  int res = sceIoRename(src_path, dst_path);
+  nameListFree(&list);
+  free(child);
+  free(path);
+  return res;
+}
 
-  if (res == SCE_ERROR_ERRNO_EEXIST && flags & (MOVE_INTEGRATE | MOVE_REPLACE)) {
-    // Src stat
-    SceIoStat src_stat;
-    memset(&src_stat, 0, sizeof(SceIoStat));
-    res = sceIoGetstat(src_path, &src_stat);
+int movePathAcrossVolumes(const char *src_path, const char *dst_path, FileProcessParam *param) {
+  int res = checkSrcDst(src_path, dst_path);
+  if (res < 0)
+    return res;
+
+  SceIoStat stat;
+  res = statPath(src_path, &stat);
+  if (res < 0)
+    return res;
+
+  res = checkCopyCollisions(src_path, dst_path);
+  if (res < 0)
+    return res;
+
+  MoveManifest m, again;
+  memset(&m, 0, sizeof(MoveManifest));
+  memset(&again, 0, sizeof(MoveManifest));
+
+  char *src = malloc(MAX_PATH_LENGTH);
+  char *dst = malloc(MAX_PATH_LENGTH);
+  if (!src || !dst) {
+    res = VITASHELL_ERROR_NO_MEMORY;
+    goto EXIT;
+  }
+
+  // 1. Record the source
+  res = manifestScan(&m, src_path, "", SCE_S_ISDIR(stat.st_mode));
+  if (res < 0)
+    goto EXIT;
+
+  // 3. Copy
+  int i;
+  for (i = 0; i < m.count; i++) {
+    MoveEntry *e = &m.entries[i];
+    res = joinPath(src, src_path, e->rel);
+    if (res >= 0)
+      res = joinPath(dst, dst_path, e->rel);
     if (res < 0)
-      return res;
+      goto EXIT;
 
-    // Dst stat
-    SceIoStat dst_stat;
-    memset(&dst_stat, 0, sizeof(SceIoStat));
-    res = sceIoGetstat(dst_path, &dst_stat);
-    if (res < 0)
-      return res;
-
-    // Is dir
-    int src_is_dir = SCE_S_ISDIR(src_stat.st_mode);
-    int dst_is_dir = SCE_S_ISDIR(dst_stat.st_mode);
-
-    // One of them is a file and the other a directory, no replacement or integration possible
-    if (src_is_dir != dst_is_dir)
-      return VITASHELL_ERROR_INVALID_TYPE;
-
-    // Replace file
-    if (!src_is_dir && !dst_is_dir && flags & MOVE_REPLACE) {
-      sceIoRemove(dst_path);
-
-      res = sceIoRename(src_path, dst_path);
+    if (e->is_dir) {
+      SceIoStat dir_stat;
+      res = statPath(src, &dir_stat);
       if (res < 0)
-        return res;
-
-      return 1;
-    }
-
-    // Integrate directory
-    if (src_is_dir && dst_is_dir && flags & MOVE_INTEGRATE) {
-      SceUID dfd = sceIoDopen(src_path);
-      if (dfd < 0)
-        return dfd;
-
-      int res = 0;
-
-      do {
-        SceIoDirent dir;
-        memset(&dir, 0, sizeof(SceIoDirent));
-
-        res = sceIoDread(dfd, &dir);
-        if (res > 0) {
-          char *new_src_path = malloc(strlen(src_path) + strlen(dir.d_name) + 2);
-          snprintf(new_src_path, MAX_PATH_LENGTH, "%s%s%s", src_path, hasEndSlash(src_path) ? "" : "/", dir.d_name);
-
-          char *new_dst_path = malloc(strlen(dst_path) + strlen(dir.d_name) + 2);
-          snprintf(new_dst_path, MAX_PATH_LENGTH, "%s%s%s", dst_path, hasEndSlash(dst_path) ? "" : "/", dir.d_name);
-
-          // Recursive move
-          int ret = movePath(new_src_path, new_dst_path, flags, param);
-
-          free(new_dst_path);
-          free(new_src_path);
-
-          if (ret <= 0) {
-            sceIoDclose(dfd);
-            return ret;
-          }
-        }
-      } while (res > 0);
-
-      sceIoDclose(dfd);
-
-      // Integrated, now remove this directory
-      sceIoRmdir(src_path);
+        goto EXIT;
+      if (!SCE_S_ISDIR(dir_stat.st_mode)) {
+        res = VITASHELL_ERROR_SOURCE_CHANGED;
+        goto EXIT;
+      }
+      dir_stat.st_mode |= SCE_S_IWUSR;
+      res = makeFolderLike(dst, &dir_stat);
+      if (res < 0)
+        goto EXIT;
+      if (fileProgress(param, DIRECTORY_SIZE)) {
+        res = 0;
+        goto EXIT;
+      }
+    } else {
+      res = copyFileChecked(src, dst, param, e->sha1, &e->size);
+      if (res <= 0)
+        goto EXIT;
     }
   }
 
-  return 1;
+  // 4. Verify the destination
+  for (i = 0; i < m.count; i++) {
+    MoveEntry *e = &m.entries[i];
+    res = joinPath(dst, dst_path, e->rel);
+    if (res < 0)
+      goto EXIT;
+
+    if (e->is_dir) {
+      SceIoStat dir_stat;
+      res = statPath(dst, &dir_stat);
+      if (res < 0)
+        goto EXIT;
+      if (!SCE_S_ISDIR(dir_stat.st_mode)) {
+        res = VITASHELL_ERROR_VERIFY_FAILED;
+        goto EXIT;
+      }
+    } else {
+      uint8_t sha1[20];
+      SceOff size = 0;
+      res = hashFile(dst, sha1, &size);
+      if (res < 0)
+        goto EXIT;
+      if (size != e->size || memcmp(sha1, e->sha1, sizeof(sha1)) != 0) {
+        res = VITASHELL_ERROR_VERIFY_FAILED;
+        goto EXIT;
+      }
+    }
+  }
+
+  // 5. The source must be unchanged: same entries, same contents
+  res = statPath(src_path, &stat);
+  if (res < 0)
+    goto EXIT;
+  res = manifestScan(&again, src_path, "", SCE_S_ISDIR(stat.st_mode));
+  if (res < 0)
+    goto EXIT;
+
+  if (again.count != m.count) {
+    res = VITASHELL_ERROR_SOURCE_CHANGED;
+    goto EXIT;
+  }
+
+  for (i = 0; i < m.count; i++) {
+    MoveEntry *e = &m.entries[i];
+    if (strcmp(e->rel, again.entries[i].rel) != 0 || e->is_dir != again.entries[i].is_dir) {
+      res = VITASHELL_ERROR_SOURCE_CHANGED;
+      goto EXIT;
+    }
+
+    if (!e->is_dir) {
+      res = joinPath(src, src_path, e->rel);
+      if (res < 0)
+        goto EXIT;
+
+      uint8_t sha1[20];
+      SceOff size = 0;
+      res = hashFile(src, sha1, &size);
+      if (res < 0)
+        goto EXIT;
+      if (size != e->size || memcmp(sha1, e->sha1, sizeof(sha1)) != 0) {
+        res = VITASHELL_ERROR_SOURCE_CHANGED;
+        goto EXIT;
+      }
+    }
+  }
+
+  if (param && param->cancelHandler && param->cancelHandler()) {
+    res = 0;
+    goto EXIT;
+  }
+
+  // 6. Remove the verified originals: files, then folders deepest first
+  for (i = 0; i < m.count; i++) {
+    MoveEntry *e = &m.entries[i];
+    if (e->is_dir)
+      continue;
+    res = joinPath(src, src_path, e->rel);
+    if (res >= 0)
+      res = sceIoRemove(src);
+    if (res < 0) {
+      res = VITASHELL_ERROR_MOVE_PARTIAL_REMOVAL;
+      goto EXIT;
+    }
+    fileProgress(param, 1);
+  }
+
+  for (i = m.count - 1; i >= 0; i--) {
+    MoveEntry *e = &m.entries[i];
+    if (!e->is_dir)
+      continue;
+    res = joinPath(src, src_path, e->rel);
+    if (res >= 0)
+      res = sceIoRmdir(src);
+    if (res < 0) {
+      res = VITASHELL_ERROR_MOVE_PARTIAL_REMOVAL;
+      goto EXIT;
+    }
+    fileProgress(param, 1);
+  }
+
+  res = 1;
+
+EXIT:
+  manifestFree(&again);
+  manifestFree(&m);
+  free(dst);
+  free(src);
+  return res;
 }
 
 typedef struct {

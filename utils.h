@@ -70,6 +70,8 @@ void closeWaitDialog();
 void errorDialog(int error);
 void infoDialog(const char *msg, ...);
 
+int getDeviceFreeSpace(const char *path, uint64_t *free_size, uint32_t *cluster_size);
+int checkFreeSpace(const char *path, uint64_t size, uint64_t *shortfall);
 int checkMemoryCardFreeSpace(const char *path, uint64_t size);
 
 void initPowerTickThread();

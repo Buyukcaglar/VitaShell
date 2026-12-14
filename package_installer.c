@@ -59,6 +59,94 @@ static int unloadScePaf() {
   return sceSysmoduleUnloadModuleInternalWithArg(SCE_SYSMODULE_INTERNAL_PAF, 0, NULL, &opt);
 }
 
+/*
+  Promoter sessions (all under promoter_lock).
+
+  PAF, the ScePromoterUtil module and its initialisation are acquired one by one and released
+  newest first, each only if it was acquired. Teardown stops at the first failure: what is left
+  is then in an unknown state, so the promoter is fenced (every later promoter call returns
+  VITASHELL_ERROR_PROMOTER_UNAVAILABLE until VitaShell restarts). It is fenced too when the
+  module must stay loaded because a hook on its imports could not be released.
+
+  An operation that committed (a title was promoted or deleted) is never reported as a plain
+  failure: if its teardown fails the result is VITASHELL_ERROR_PROMOTED_CLEANUP_FAILED, and
+  callers must neither repeat nor reverse it.
+*/
+typedef struct {
+  int paf;
+  int module;
+  int util;
+} PromoterSession;
+
+static int promoter_fenced = 0;
+
+static int promoterAcquire(PromoterSession *s) {
+  memset(s, 0, sizeof(PromoterSession));
+  if (promoter_fenced)
+    return VITASHELL_ERROR_PROMOTER_UNAVAILABLE;
+
+  int res = loadScePaf();
+  if (res < 0)
+    return res;
+  s->paf = 1;
+
+  res = sceSysmoduleLoadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+  if (res < 0)
+    return res;
+  s->module = 1;
+
+  res = scePromoterUtilityInit();
+  if (res < 0)
+    return res;
+  s->util = 1;
+
+  return 0;
+}
+
+// keep_module: a hook on the module's imports may still be installed, so nothing is unloaded
+static int promoterRelease(PromoterSession *s, int keep_module) {
+  int res = 0;
+
+  if (keep_module) {
+    res = VITASHELL_ERROR_PROMOTER_UNAVAILABLE;
+    goto FENCE;
+  }
+
+  if (s->util) {
+    res = scePromoterUtilityExit();
+    if (res < 0)
+      goto FENCE;
+    s->util = 0;
+  }
+
+  if (s->module) {
+    res = sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+    if (res < 0)
+      goto FENCE;
+    s->module = 0;
+  }
+
+  if (s->paf) {
+    res = unloadScePaf();
+    if (res < 0)
+      goto FENCE;
+    s->paf = 0;
+  }
+
+  return 0;
+
+FENCE:
+  promoter_fenced = 1;
+  return res;
+}
+
+// The result of an operation `op` (committed: it took effect) followed by teardown `td`
+static int promoterResult(int op, int committed, int td) {
+  if (committed)
+    return td < 0 ? VITASHELL_ERROR_PROMOTED_CLEANUP_FAILED : op;
+  return op < 0 ? op : td;
+}
+
 static int promotePsmLocked(const char *path, const char *titleid) {
   int res;
   
@@ -69,35 +157,16 @@ static int promotePsmLocked(const char *path, const char *titleid) {
   promoteArgs.type = SCE_PKG_TYPE_PSM;
   promoteArgs.attribute = 0x1;
 
-  res = loadScePaf();
-  if (res < 0)
+  PromoterSession s;
+  res = promoterAcquire(&s);
+  if (res < 0) {
+    promoterRelease(&s, 0);
     return res;
-
-  res = sceSysmoduleLoadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
-  if (res < 0)
-    return res;
-
-  res = scePromoterUtilityInit();
-  if (res < 0)
-    return res;
+  }
 
   res = scePromoterUtilityPromoteImport(&promoteArgs);
-  if (res < 0)
-    return res;
 
-  res = scePromoterUtilityExit();
-  if (res < 0)
-    return res;
-
-  res = sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
-  if (res < 0)
-    return res;
-
-  res = unloadScePaf();
-  if (res < 0)
-    return res;
-
-  return res;
+  return promoterResult(res, res >= 0, promoterRelease(&s, 0));
 }
 
 /*
@@ -121,8 +190,8 @@ static int promotePsmLocked(const char *path, const char *titleid) {
     spoofed value (what sceKernelGetSystemSwVersion and the kernel report) must not decide
     this. Elsewhere, or if the hook can't be installed, promote runs exactly as before;
   - if releasing the hook ever fails, the hook stays installed and ScePromoterUtil stays
-    loaded until VitaShell exits (it is never unloaded with a live hook); later promotes keep
-    the shortened waits through that hook, and no second hook is installed.
+    loaded until VitaShell exits (it is never unloaded with a live hook), and the promoter is
+    fenced: no later promote, delete or check loads, uses or unloads it in this run.
 */
 #define PROMOTER_POLL_US (50 * 1000)
 
@@ -153,17 +222,12 @@ static int promoteAppLocked(const char *path) {
   SceUID delay_hook = -1;
   int own_hook = 0;
 
-  res = loadScePaf();
-  if (res < 0)
+  PromoterSession s;
+  res = promoterAcquire(&s);
+  if (res < 0) {
+    promoterRelease(&s, 0);
     return res;
-
-  res = sceSysmoduleLoadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
-  if (res < 0)
-    return res;
-
-  res = scePromoterUtilityInit();
-  if (res < 0)
-    return res;
+  }
 
   // sceKernelDelayThread as imported by ScePromoterUtil only; released again before the
   // module can be unloaded
@@ -184,26 +248,8 @@ static int promoteAppLocked(const char *path) {
   if (own_hook)
     __atomic_store_n(&promoter_hook_busy, 0, __ATOMIC_RELEASE);
 
-  if (res < 0)
-    return res;
-
   // Never unload the module while a hook on its imports may still be installed
-  if (hook_left)
-    return res;
-
-  res = scePromoterUtilityExit();
-  if (res < 0)
-    return res;
-
-  res = sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
-  if (res < 0)
-    return res;
-
-  res = unloadScePaf();
-  if (res < 0)
-    return res;
-
-  return res;
+  return promoterResult(res, res >= 0, promoterRelease(&s, hook_left));
 }
 
 static int deleteAppLocked(const char *titleid) {
@@ -211,68 +257,36 @@ static int deleteAppLocked(const char *titleid) {
 
   sceAppMgrDestroyOtherApp();
 
-  res = loadScePaf();
-  if (res < 0)
+  PromoterSession s;
+  res = promoterAcquire(&s);
+  if (res < 0) {
+    promoterRelease(&s, 0);
     return res;
-
-  res = sceSysmoduleLoadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
-  if (res < 0)
-    return res;
-
-  res = scePromoterUtilityInit();
-  if (res < 0)
-    return res;
+  }
 
   res = scePromoterUtilityDeletePkg(titleid);
-  if (res < 0)
-    return res;
 
-  res = scePromoterUtilityExit();
-  if (res < 0)
-    return res;
-
-  res = sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
-  if (res < 0)
-    return res;
-
-  res = unloadScePaf();
-  if (res < 0)
-    return res;
-
-  return res;
+  return promoterResult(res, res >= 0, promoterRelease(&s, 0));
 }
 
 static int checkAppExistLocked(const char *titleid) {
   int res;
   int ret;
 
-  res = loadScePaf();
-  if (res < 0)
+  PromoterSession s;
+  res = promoterAcquire(&s);
+  if (res < 0) {
+    promoterRelease(&s, 0);
     return res;
-
-  res = sceSysmoduleLoadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
-  if (res < 0)
-    return res;
-
-  res = scePromoterUtilityInit();
-  if (res < 0)
-    return res;
+  }
 
   ret = scePromoterUtilityCheckExist(titleid, &res);
-  if (res < 0)
-    return res;
 
-  res = scePromoterUtilityExit();
+  int td = promoterRelease(&s, 0);
   if (res < 0)
     return res;
-
-  res = sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
-  if (res < 0)
-    return res;
-
-  res = unloadScePaf();
-  if (res < 0)
-    return res;
+  if (td < 0)
+    return td;
 
   return ret >= 0;
 }
@@ -428,6 +442,38 @@ int makeHeadBin() {
   return res < 0 ? res : 1;
 }
 
+/*
+  Space preflight (before anything is written): every file of the stage takes whole clusters
+  and every folder at least one, so many small files need far more than their logical size.
+  The free space query must succeed; nothing is credited on top of what it reports.
+*/
+#define INSTALL_CLUSTER_FALLBACK (64 * 1024)
+
+static int checkInstallSpace(const char *src_path, uint64_t *shortfall) {
+  uint64_t free_size = 0, need = 0;
+  uint32_t cluster = 0;
+  *shortfall = 0;
+
+  int res = getDeviceFreeSpace(PACKAGE_DIR, &free_size, &cluster);
+  if (res < 0)
+    return res;
+
+  // No usable unit reported (safe mode, odd value): assume the measured ux0: geometry
+  if (cluster < 512 || cluster > 16 * 1024 * 1024 || (cluster & (cluster - 1)))
+    cluster = INSTALL_CLUSTER_FALLBACK;
+
+  res = getArchivePathAllocation(src_path, cluster, &need);
+  if (res < 0)
+    return res;
+
+  if (need > free_size) {
+    *shortfall = need - free_size;
+    return VITASHELL_ERROR_NOT_ENOUGH_SPACE;
+  }
+
+  return 0;
+}
+
 static int installPackageLocked(const char *file, int *owned) {
   int res;
 
@@ -437,7 +483,14 @@ static int installPackageLocked(const char *file, int *owned) {
     return res;
 
   char src_path[MAX_PATH_LENGTH];
-  int n = snprintf(src_path, sizeof(src_path), "%s/sce_sys/param.sfo", file);
+  uint64_t shortfall = 0;
+  int n = snprintf(src_path, sizeof(src_path), "%s/", file);
+  if (n < 0 || n >= sizeof(src_path) || (res = checkInstallSpace(src_path, &shortfall)) < 0) {
+    archiveClose();
+    return n < 0 || n >= sizeof(src_path) ? VITASHELL_ERROR_INVALID_ARGUMENT : res;
+  }
+
+  n = snprintf(src_path, sizeof(src_path), "%s/sce_sys/param.sfo", file);
   if (n < 0 || n >= sizeof(src_path) || archiveFileGetstat(src_path, NULL) < 0) {
     archiveClose();
     return VITASHELL_ERROR_INVALID_ARGUMENT;
@@ -454,6 +507,9 @@ static int installPackageLocked(const char *file, int *owned) {
   // Src path
   strcpy(src_path, file);
   addEndSlash(src_path);
+
+  // The stage was just created by this install and is removed as a whole on failure
+  archiveClaimFreshDestination(PACKAGE_DIR "/");
 
   // Extract process
   res = extractArchivePath(src_path, PACKAGE_DIR "/", NULL);
@@ -517,6 +573,64 @@ static void installFailed(int error, const char *original, int new_header) {
   errorDialog(error);
 }
 
+/*
+  Install warning consent.
+
+  Every warning install_thread() shows gets a new token. The UI records the answer for the
+  pending warning only (installWarningAnswer() from main.c); the worker waits for the answer
+  to its own token and consumes it once. Only an explicit Yes for that token lets the install
+  continue: a No, a dialog that was closed or replaced without an answer, a later warning, or
+  an answer that was already consumed all stop it, however late the worker looks. (The dialog
+  step alone is not enough: the UI resets CANCELED to NONE on its next frame.)
+*/
+#define CONSENT_NONE 0
+#define CONSENT_YES  1
+#define CONSENT_NO   2
+#define CONSENT_USED 3
+
+static unsigned int consent_state; // token << 2 | decision; token 0: no warning yet
+static unsigned int consent_tokens;
+
+static unsigned int installWarningBegin(void) {
+  unsigned int token;
+  do {
+    token = __atomic_add_fetch(&consent_tokens, 1, __ATOMIC_ACQ_REL) & 0x3FFFFFFF;
+  } while (token == 0);
+  __atomic_store_n(&consent_state, token << 2 | CONSENT_NONE, __ATOMIC_RELEASE);
+  return token;
+}
+
+void installWarningAnswer(int yes) {
+  unsigned int cur = __atomic_load_n(&consent_state, __ATOMIC_ACQUIRE);
+  if ((cur >> 2) == 0 || (cur & 3) != CONSENT_NONE)
+    return; // nothing pending
+  __atomic_compare_exchange_n(&consent_state, &cur, (cur & ~3u) | (yes ? CONSENT_YES : CONSENT_NO),
+                              0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+// 1 only for an explicit Yes to this warning; consumes the answer
+static int installWarningConsent(unsigned int token) {
+  while (1) {
+    unsigned int cur = __atomic_load_n(&consent_state, __ATOMIC_ACQUIRE);
+    if ((cur >> 2) != token || (cur & 3) != CONSENT_NONE)
+      break;
+    if (getDialogStep() != DIALOG_STEP_INSTALL_WARNING)
+      break; // closed or replaced; an answer recorded before that is checked below
+    sceKernelDelayThread(10 * 1000);
+  }
+
+  unsigned int yes = token << 2 | CONSENT_YES;
+  if (__atomic_compare_exchange_n(&consent_state, &yes, token << 2 | CONSENT_USED, 0,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return 1;
+
+  // No answer or No: no later answer can count for this warning
+  unsigned int none = token << 2 | CONSENT_NONE;
+  __atomic_compare_exchange_n(&consent_state, &none, token << 2 | CONSENT_USED, 0,
+                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  return 0;
+}
+
 int install_thread(SceSize args_size, InstallArguments *args) {
   int res;
   SceUID thid = -1;
@@ -569,16 +683,12 @@ int install_thread(SceSize args_size, InstallArguments *args) {
       if (!vitashell_config.disable_warning && authid != 0x2F00000000000002) {
         closeWaitDialog();
 
+        unsigned int token = installWarningBegin();
         initMessageDialog(SCE_MSG_DIALOG_BUTTON_TYPE_YESNO, language_container[INSTALL_WARNING]);
         setDialogStep(DIALOG_STEP_INSTALL_WARNING);
 
-        // Wait for response
-        while (getDialogStep() == DIALOG_STEP_INSTALL_WARNING) {
-          sceKernelDelayThread(10 * 1000);
-        }
-
-        // Canceled
-        if (getDialogStep() == DIALOG_STEP_CANCELED) {
+        // Wait for response: only an explicit Yes to this warning continues
+        if (!installWarningConsent(token)) {
           closeWaitDialog();
           goto EXIT;
         }
@@ -632,16 +742,12 @@ int install_thread(SceSize args_size, InstallArguments *args) {
     if (!vitashell_config.disable_warning && unsafe) {
       closeWaitDialog();
 
+      unsigned int token = installWarningBegin();
       initMessageDialog(SCE_MSG_DIALOG_BUTTON_TYPE_YESNO, language_container[unsafe == 2 ? INSTALL_BRICK_WARNING : INSTALL_WARNING]);
       setDialogStep(DIALOG_STEP_INSTALL_WARNING);
 
-      // Wait for response
-      while (getDialogStep() == DIALOG_STEP_INSTALL_WARNING) {
-        sceKernelDelayThread(10 * 1000);
-      }
-
-      // Canceled
-      if (getDialogStep() == DIALOG_STEP_CANCELED) {
+      // Wait for response: only an explicit Yes to this warning continues
+      if (!installWarningConsent(token)) {
         closeWaitDialog();
         goto EXIT;
       }
@@ -659,11 +765,27 @@ int install_thread(SceSize args_size, InstallArguments *args) {
     // Get archive path info
     uint64_t size = 0;
     uint32_t folders = 0, files = 0;
-    getArchivePathInfo(src_path, &size, &folders, &files, NULL);
+    res = getArchivePathInfo(src_path, &size, &folders, &files, NULL);
+    if (res < 0) {
+      closeWaitDialog();
+      errorDialog(res);
+      goto EXIT;
+    }
 
     // Check memory card free space
-    if (checkMemoryCardFreeSpace(PACKAGE_DIR, size))
+    uint64_t shortfall = 0;
+    res = checkInstallSpace(src_path, &shortfall);
+    if (res < 0) {
+      closeWaitDialog();
+      if (res == VITASHELL_ERROR_NOT_ENOUGH_SPACE) {
+        char size_string[16];
+        getSizeString(size_string, shortfall);
+        infoDialog(language_container[NO_SPACE_ERROR], size_string);
+      } else {
+        errorDialog(res);
+      }
       goto EXIT;
+    }
 
     res = sceIoMkdir(PACKAGE_DIR, 0777);
     if (res < 0) {
@@ -672,6 +794,9 @@ int install_thread(SceSize args_size, InstallArguments *args) {
       goto EXIT;
     }
     owned = 1;
+
+    // The stage was just created by this install and is removed as a whole on failure
+    archiveClaimFreshDestination(PACKAGE_DIR "/");
 
     // Update thread
     thid = createStartUpdateThread(size + folders*DIRECTORY_SIZE, 1);
@@ -716,7 +841,13 @@ int install_thread(SceSize args_size, InstallArguments *args) {
   res = promoteApp(PACKAGE_DIR);
   if (res < 0) {
     closeWaitDialog();
-    installFailed(res, isFolder ? args->file : NULL, new_header);
+    if (res == VITASHELL_ERROR_PROMOTED_CLEANUP_FAILED) {
+      // Installed: nothing to restore or retry; the promoter stays fenced until VitaShell restarts
+      infoDialog("Installed, but the promoter could not be released (0x%08X). "
+                 "Restart VitaShell before installing again.", res);
+    } else {
+      installFailed(res, isFolder ? args->file : NULL, new_header);
+    }
     goto EXIT;
   }
 

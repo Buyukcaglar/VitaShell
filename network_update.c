@@ -148,7 +148,13 @@ int update_extract_thread(SceSize args, void *argp) {
   // Get archive path info
   uint64_t size = 0;
   uint32_t folders = 0, files = 0;
-  getArchivePathInfo(src_path, &size, &folders, &files, NULL);
+  res = getArchivePathInfo(src_path, &size, &folders, &files, NULL);
+  if (res < 0) {
+    archiveClose();
+    closeWaitDialog();
+    errorDialog(res);
+    goto EXIT;
+  }
 
   // Update thread
   thid = createStartUpdateThread(size + folders * DIRECTORY_SIZE, 1);
@@ -161,6 +167,9 @@ int update_extract_thread(SceSize args, void *argp) {
   param.max = size + folders * DIRECTORY_SIZE;
   param.SetProgress = SetProgress;
   param.cancelHandler = cancelHandler;
+
+  // The stage was just created by this update and is removed as a whole on failure
+  archiveClaimFreshDestination(PACKAGE_DIR "/");
 
   res = extractArchivePath(src_path, PACKAGE_DIR "/", &param);
   int close_res = archiveClose();

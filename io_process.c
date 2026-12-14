@@ -263,10 +263,18 @@ int copy_thread(SceSize args_size, CopyArguments *args) {
     for (i = 0; i < args->copy_list->length; i++) {
       snprintf(src_path, MAX_PATH_LENGTH, "%s%s", args->copy_list->path, copy_entry->name);
 
+      int res;
       if (args->copy_mode == COPY_MODE_EXTRACT) {
-        getArchivePathInfo(src_path, &size, &folders, &files, NULL);
+        res = getArchivePathInfo(src_path, &size, &folders, &files, NULL);
       } else {
-        getPathInfo(src_path, &size, &folders, &files, NULL);
+        res = getPathInfo(src_path, &size, &folders, &files, NULL);
+      }
+
+      // An incomplete walk would understate the space needed: stop before writing anything
+      if (res < 0) {
+        closeWaitDialog();
+        errorDialog(res);
+        goto EXIT;
       }
 
       copy_entry = copy_entry->next;
@@ -306,6 +314,15 @@ int copy_thread(SceSize args_size, CopyArguments *args) {
           errorDialog(res);
           goto EXIT;
         }
+      } else if (args->copy_mode == COPY_MODE_MOVE) {
+        // Copy, verify both sides, then remove only the verified originals (file.c)
+        int res = movePathAcrossVolumes(src_path, dst_path, &param);
+        if (res <= 0) {
+          closeWaitDialog();
+          setDialogStep(DIALOG_STEP_CANCELED);
+          errorDialog(res);
+          goto EXIT;
+        }
       } else {
         int res = copyPath(src_path, dst_path, &param);
         if (res <= 0) {
@@ -317,30 +334,6 @@ int copy_thread(SceSize args_size, CopyArguments *args) {
       }
 
       copy_entry = copy_entry->next;
-    }
-
-    // Remove src when moving between partitions
-    if (args->copy_mode == COPY_MODE_MOVE) {
-      copy_entry = args->copy_list->head;
-
-      for (i = 0; i < args->copy_list->length; i++) {
-        snprintf(path, MAX_PATH_LENGTH, "%s%s", args->copy_list->path, copy_entry->name);
-
-        FileProcessParam param;
-        param.value = &value;
-        param.max = total;
-        param.SetProgress = SetProgress;
-        param.cancelHandler = cancelHandler;
-        int res = removePath(path, &param);
-        if (res <= 0) {
-          closeWaitDialog();
-          setDialogStep(DIALOG_STEP_CANCELED);
-          errorDialog(res);
-          goto EXIT;
-        }
-
-        copy_entry = copy_entry->next;
-      }
     }
 
     // Set progress to 100%

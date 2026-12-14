@@ -46,6 +46,31 @@ enum VitaShellErrors {
   VITASHELL_ERROR_ARCHIVE_PATH_CONFLICT = 0xF0060001, // a name is both a file and a non-empty folder
   VITASHELL_ERROR_WRITE_NO_PROGRESS     = 0xF0060002, // sceIoWrite() wrote nothing
 
+  // Copy, move, extraction and download publication (see "Staged publication" in file.h)
+  VITASHELL_ERROR_PATH_TOO_LONG           = 0xF0070000, // a joined path does not fit
+  VITASHELL_ERROR_DST_COLLISION           = 0xF0070001, // a file and a folder of the same name
+  VITASHELL_ERROR_SOURCE_CHANGED          = 0xF0070002, // the source changed while it was copied
+  VITASHELL_ERROR_VERIFY_FAILED           = 0xF0070003, // the written copy does not match
+  VITASHELL_ERROR_PUBLISH_ROLLBACK_FAILED = 0xF0070004, // old file kept as "<name>.vs-old-N"
+  VITASHELL_ERROR_PUBLISH_CLEANUP_FAILED  = 0xF0070005, // new file in place, old one kept as "<name>.vs-old-N"
+  VITASHELL_ERROR_MOVE_PARTIAL_REMOVAL    = 0xF0070006, // moved and verified, some originals remain
+  VITASHELL_ERROR_NO_VACANT_NAME          = 0xF0070007, // no free temporary name next to the destination
+
+  // Archive enumeration and space checks
+  VITASHELL_ERROR_ARCHIVE_TREE            = 0xF0080000, // the archive tree is incomplete
+  VITASHELL_ERROR_SIZE_OVERFLOW           = 0xF0080001, // a size sum overflowed
+  VITASHELL_ERROR_FREE_SPACE_QUERY        = 0xF0080002, // free space could not be read
+  VITASHELL_ERROR_NOT_ENOUGH_SPACE        = 0xF0080003, // known shortfall, nothing was changed
+  VITASHELL_ERROR_WRITER_UNSETTLED        = 0xF0080004, // writer thread exit unproven: restart VitaShell
+
+  // Installer
+  VITASHELL_ERROR_NOT_CONFIRMED           = 0xF0090000, // the warning was not answered with Yes
+  VITASHELL_ERROR_PROMOTED_CLEANUP_FAILED = 0xF0090001, // installed; ScePromoterUtil teardown failed
+  VITASHELL_ERROR_PROMOTER_UNAVAILABLE    = 0xF0090002, // an earlier teardown failed: promoter fenced
+
+  // Downloads
+  VITASHELL_ERROR_HTTP_STATUS             = 0xF00A0000, // the server did not answer 200
+  VITASHELL_ERROR_DOWNLOAD_INCOMPLETE     = 0xF00A0001, // the body is shorter or longer than announced
 
 
 
