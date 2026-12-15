@@ -237,6 +237,22 @@ int makeZip(const char *zip_file, const char *src_path, int filename_start, int 
   return res;
 }
 
+/*
+  Space to ask for before writing a zip: the data (stored as is at level 0, guessed at 70 % when
+  deflated), the headers of every entry and whole clusters. An estimate: incompressible data can
+  still run out of space, which the writer reports.
+*/
+#define ZIP_ENTRY_OVERHEAD 256
+
+static int estimateZipSize(uint64_t size, uint32_t entries, int level, uint32_t unit, uint64_t *need) {
+  uint64_t data = level == 0 ? size : size / 10 * 7 + size % 10 * 7 / 10;
+  uint64_t bytes = (uint64_t)entries * ZIP_ENTRY_OVERHEAD;
+  *need = 0;
+  if (data > INT64_MAX - bytes)
+    return VITASHELL_ERROR_SIZE_OVERFLOW;
+  return addAllocatedSize(need, data + bytes, unit);
+}
+
 int compress_thread(SceSize args_size, CompressArguments *args) {
   SceUID thid = -1;
 
@@ -274,13 +290,24 @@ int compress_thread(SceSize args_size, CompressArguments *args) {
   int i;
   for (i = 0; i < count; i++) {
     snprintf(path, MAX_PATH_LENGTH, "%s%s", args->file_list->path, mark_entry->name);
-    getPathInfo(path, &size, &folders, &files, NULL);
+    int res = getPathInfo(path, &size, &folders, &files, NULL);
+    if (res < 0) {
+      closeWaitDialog();
+      errorDialog(res);
+      goto EXIT;
+    }
     mark_entry = mark_entry->next;
   }
 
   // Check memory card free space
-  double guessed_size = (double)size * 0.7;
-  if (checkMemoryCardFreeSpace(args->path, (uint64_t)guessed_size))
+  uint64_t need = 0;
+  int est = estimateZipSize(size, folders + files, args->level, getAllocationUnit(args->path), &need);
+  if (est < 0) {
+    closeWaitDialog();
+    errorDialog(est);
+    goto EXIT;
+  }
+  if (checkMemoryCardFreeSpace(args->path, need))
     goto EXIT;
 
   // Update thread

@@ -29,6 +29,11 @@
 
 #include "vitashell_kernel.h"
 
+// Data folder of the title this module is built for (set by the top CMakeLists.txt)
+#ifndef VITASHELL_HOME_DIR
+#define VITASHELL_HOME_DIR "VitaShell"
+#endif
+
 #define MOUNT_POINT_ID 0x800
 
 int module_get_export_func(SceUID pid, const char *modname, uint32_t libnid, uint32_t funcnid, uintptr_t *func);
@@ -305,7 +310,7 @@ int module_start(SceSize args, void *argp) {
     return SCE_KERNEL_START_SUCCESS;
 
   // Load SceUsbMass
-  SceUID modid = ksceKernelLoadStartModule("ux0:VitaShell/module/umass.skprx", 0, NULL, 0, NULL, NULL);
+  SceUID modid = ksceKernelLoadStartModule("ux0:" VITASHELL_HOME_DIR "/module/umass.skprx", 0, NULL, 0, NULL, NULL);
 
   // Release patch
   taiHookReleaseForKernel(tmp1, ksceSysrootIsSafeModeRef);

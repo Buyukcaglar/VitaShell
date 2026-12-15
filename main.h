@@ -58,11 +58,17 @@
 
 #define VITASHELL_VERSION ((VITASHELL_VERSION_MAJOR << 0x18) | (VITASHELL_VERSION_MINOR << 0x10))
 
-#define VITASHELL_LASTDIR "ux0:VitaShell/internal/lastdir.txt"
+// Data folder of this title, relative to the partition (set by CMakeLists.txt from the title ID)
+#ifndef VITASHELL_HOME_DIR
+#define VITASHELL_HOME_DIR "VitaShell"
+#endif
+#define VITASHELL_HOME "ux0:" VITASHELL_HOME_DIR
+
+#define VITASHELL_LASTDIR VITASHELL_HOME "/internal/lastdir.txt"
 
 // needs / at the end
-#define VITASHELL_BOOKMARKS_PATH "ux0:VitaShell/bookmarks/"
-#define VITASHELL_RECENT_PATH "ux0:VitaShell/recent/"
+#define VITASHELL_BOOKMARKS_PATH VITASHELL_HOME "/bookmarks/"
+#define VITASHELL_RECENT_PATH VITASHELL_HOME "/recent/"
 #define VITASHELL_RECENT_PATH_DELETE_INTERVAL_DAYS 14
 
 #define VITASHELL_TITLEID "VITASHELL"

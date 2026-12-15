@@ -16,6 +16,8 @@
   along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#ifdef VITASHELL_NETWORK_UPDATE
+
 #include "main.h"
 #include "io_process.h"
 #include "network_update.h"
@@ -29,8 +31,8 @@
 
 #define BASE_ADDRESS "https://raw.githubusercontent.com/TheOfficialFloW/VitaShell/master/release"
 #define VERSION_URL "/version.bin"
-#define VITASHELL_UPDATE_FILE "ux0:VitaShell/internal/VitaShell.vpk"
-#define VITASHELL_VERSION_FILE "ux0:VitaShell/internal/version.bin"
+#define VITASHELL_UPDATE_FILE VITASHELL_HOME "/internal/VitaShell.vpk"
+#define VITASHELL_VERSION_FILE VITASHELL_HOME "/internal/version.bin"
 
 extern unsigned char _binary_resources_updater_eboot_bin_start;
 extern unsigned char _binary_resources_updater_eboot_bin_size;
@@ -217,3 +219,5 @@ EXIT:
 
   return sceKernelExitDeleteThread(0);
 }
+
+#endif

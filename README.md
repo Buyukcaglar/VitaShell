@@ -76,6 +76,11 @@ You can customize those files:
 | text_icon.png          | Text icon                   |
 | wallpaper.png          | Wallpaper                   |
 
+**Fork notes:** this fork is built without the network updater (the original one would offer the official
+release and replace the fork). Build with `-DNETWORK_UPDATE=ON` to include it; this works only for the title
+`VITASHELL`. A build under another title ID keeps its settings, themes and language files in
+`ux0:data/<TITLEID>/` in place of `ux0:VitaShell/`.
+
 **Theme setting:** VitaShell will load the theme that is set in `ux0:VitaShell/theme/theme.txt` (`THEME_NAME = "YOUR_THEME_NAME"`)
 
 **General info:** You don't need to have all these files in your custom theme, if one of them is missing, the default image file will be loaded instead.

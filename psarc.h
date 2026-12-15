@@ -24,6 +24,7 @@
 int fileListGetPsarcEntries(FileList *list, const char *path, int sort);
 
 int getPsarcPathInfo(const char *path, uint64_t *size, uint32_t *folders, uint32_t *files, int (* handler)(const char *path));
+int getPsarcPathAllocation(const char *path, uint32_t cluster, uint64_t *bytes);
 int extractPsarcPath(const char *src_path, const char *dst_path, FileProcessParam *param);
 
 int psarcFileGetstat(const char *file, SceIoStat *stat);

@@ -286,6 +286,40 @@ int fileListGetPsarcEntries(FileList *list, const char *path, int sort) {
   return 0;
 }
 
+// Bytes the tree takes in whole `cluster`-byte units, added to *bytes (see getArchivePathAllocation)
+int getPsarcPathAllocation(const char *path, uint32_t cluster, uint64_t *bytes) {
+  SceFiosDH dh = -1;
+  SceFiosBuffer buf = SCE_FIOS_BUFFER_INITIALIZER;
+  if (sceFiosDHOpenSync(NULL, &dh, path, buf) < 0) {
+    SceFiosStat stat;
+    memset(&stat, 0, sizeof(SceFiosStat));
+    int res = sceFiosStatSync(NULL, path, &stat);
+    return res < 0 ? res : addAllocatedSize(bytes, stat.fileSize, cluster);
+  }
+
+  char *new_path = malloc(MAX_PATH_LENGTH);
+  int ret = new_path ? addAllocatedSize(bytes, cluster, cluster) : VITASHELL_ERROR_NO_MEMORY;
+  while (ret >= 0) {
+    SceFiosDirEntry dir;
+    memset(&dir, 0, sizeof(SceFiosDirEntry));
+    if (sceFiosDHReadSync(NULL, dh, &dir) < 0)
+      break;
+
+    if (dir.statFlags & 0x1) {
+      int n = snprintf(new_path, MAX_PATH_LENGTH, "%s%s%s", path, hasEndSlash(path) ? "" : "/",
+                       dir.fullPath + dir.offsetToName);
+      ret = n < 0 || n >= MAX_PATH_LENGTH ? (int)VITASHELL_ERROR_PATH_TOO_LONG
+                                         : getPsarcPathAllocation(new_path, cluster, bytes);
+    } else {
+      ret = addAllocatedSize(bytes, dir.fileSize, cluster);
+    }
+  }
+
+  free(new_path);
+  sceFiosDHCloseSync(NULL, dh);
+  return ret < 0 ? ret : 0;
+}
+
 int getPsarcPathInfo(const char *path, uint64_t *size, uint32_t *folders, uint32_t *files, int (* handler)(const char *path)) {
   SceFiosDH dh = -1;
   SceFiosBuffer buf = SCE_FIOS_BUFFER_INITIALIZER;

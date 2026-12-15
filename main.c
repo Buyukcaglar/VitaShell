@@ -237,7 +237,7 @@ void initUsb() {
   if (!path)
     return;
 
-  usbdevice_modid = startUsb("ux0:VitaShell/module/usbdevice.skprx", path, SCE_USBSTOR_VSTOR_TYPE_FAT);
+  usbdevice_modid = startUsb(VITASHELL_HOME "/module/usbdevice.skprx", path, SCE_USBSTOR_VSTOR_TYPE_FAT);
   if (usbdevice_modid >= 0) {
     // Lock power timers
     powerLock();
@@ -869,6 +869,7 @@ int dialogSteps() {
       break;
     }
     
+#ifdef VITASHELL_NETWORK_UPDATE
     case DIALOG_STEP_UPDATE_QUESTION:
     {
       if (msg_result == MESSAGE_DIALOG_RESULT_YES) {
@@ -894,6 +895,7 @@ int dialogSteps() {
       break;
     }
     
+#endif
     case DIALOG_STEP_SETTINGS_AGREEMENT:
     {
       if (msg_result == MESSAGE_DIALOG_RESULT_YES) {
@@ -926,6 +928,7 @@ int dialogSteps() {
       break;
     }
     
+#ifdef VITASHELL_NETWORK_UPDATE
     case DIALOG_STEP_EXTRACTED:
     {
 			removePath("ux0:patch/VITASHELL", NULL);
@@ -933,6 +936,7 @@ int dialogSteps() {
       setDialogStep(DIALOG_STEP_NONE);
       break;
     }
+#endif
       
     case DIALOG_STEP_QR:
     {
@@ -1267,12 +1271,14 @@ int main(int argc, const char *argv[]) {
   initContextMenuWidth();
   initTextContextMenuWidth();
   
+#ifdef VITASHELL_NETWORK_UPDATE
   // Automatic network update
   if (!vitashell_config.disable_autoupdate) {
     SceUID thid = sceKernelCreateThread("network_update_thread", network_update_thread, 0x10000100, 0x100000, 0, 0, NULL);
     if (thid >= 0)
       sceKernelStartThread(thid, 0, NULL);
   }
+#endif
 
   // File browser
   browserMain();

@@ -50,7 +50,7 @@ int mountGamecardUx0() {
   sceIoMkdir("ux0:temp", 0006);
 
   // Remove lastdir.txt file
-  sceIoRemove("ux0:VitaShell/internal/lastdir.txt");
+  sceIoRemove(VITASHELL_HOME "/internal/lastdir.txt");
 
   // Copy VitaShell
   copyPath("ur0:temp/app", "ux0:app/VITASHELL", NULL);
@@ -99,7 +99,7 @@ int mountUsbUx0() {
   sceIoMkdir("uma0:temp", 0006);
 
   // Remove lastdir.txt file
-  sceIoRemove("uma0:VitaShell/internal/lastdir.txt");
+  sceIoRemove("uma0:" VITASHELL_HOME_DIR "/internal/lastdir.txt");
 
   // Redirect ux0: to uma0:
   shellUserRedirectUx0("sdstor0:uma-pp-act-a", "sdstor0:uma-lp-act-entire");

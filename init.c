@@ -94,68 +94,68 @@ extern unsigned char _binary_modules_usbdevice_usbdevice_skprx_size;
 #define DEFAULT_FILE(path, name, replace) { path, (void *)&_binary_resources_##name##_start, (int)&_binary_resources_##name##_size, replace }
 
 static DefaultFile default_files[] = {
-  DEFAULT_FILE("ux0:VitaShell/language/english_us.txt", english_us_txt, 0),
+  DEFAULT_FILE(VITASHELL_HOME "/language/english_us.txt", english_us_txt, 0),
 
-  DEFAULT_FILE("ux0:VitaShell/theme/theme.txt", theme_txt, 0),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/theme.txt", theme_txt, 0),
 
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/colors.txt", default_colors_txt, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/archive_icon.png", default_archive_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/audio_icon.png", default_audio_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/battery.png", default_battery_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/battery_bar_charge.png", default_battery_bar_charge_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/battery_bar_green.png", default_battery_bar_green_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/battery_bar_red.png", default_battery_bar_red_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/cover.png", default_cover_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/fastforward.png", default_fastforward_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/fastrewind.png", default_fastrewind_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/file_icon.png", default_file_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/file_symlink_icon.png",default_file_symlink_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/folder_icon.png", default_folder_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/folder_symlink_icon.png",default_folder_symlink_icon_png,  1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/ftp.png", default_ftp_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/image_icon.png", default_image_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/pause.png", default_pause_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/play.png", default_play_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/sfo_icon.png", default_sfo_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Default/text_icon.png", default_text_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/colors.txt", default_colors_txt, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/archive_icon.png", default_archive_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/audio_icon.png", default_audio_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/battery.png", default_battery_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/battery_bar_charge.png", default_battery_bar_charge_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/battery_bar_green.png", default_battery_bar_green_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/battery_bar_red.png", default_battery_bar_red_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/cover.png", default_cover_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/fastforward.png", default_fastforward_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/fastrewind.png", default_fastrewind_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/file_icon.png", default_file_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/file_symlink_icon.png",default_file_symlink_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/folder_icon.png", default_folder_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/folder_symlink_icon.png",default_folder_symlink_icon_png,  1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/ftp.png", default_ftp_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/image_icon.png", default_image_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/pause.png", default_pause_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/play.png", default_play_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/sfo_icon.png", default_sfo_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Default/text_icon.png", default_text_icon_png, 1),
 
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/colors.txt", electron_colors_txt, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/archive_icon.png", electron_archive_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/audio_icon.png", electron_audio_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/battery.png", electron_battery_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/battery_bar_charge.png", electron_battery_bar_charge_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/battery_bar_green.png", electron_battery_bar_green_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/battery_bar_red.png", electron_battery_bar_red_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/bg_audioplayer.png", electron_bg_audioplayer_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/bg_browser.png", electron_bg_browser_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/bg_hexeditor.png", electron_bg_hexeditor_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/bg_photoviewer.png", electron_bg_photoviewer_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/bg_texteditor.png", electron_bg_texteditor_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/context.png", electron_context_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/context_more.png", electron_context_more_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/cover.png", electron_cover_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/dialog.png", electron_dialog_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/fastforward.png", electron_fastforward_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/fastrewind.png", electron_fastrewind_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/file_icon.png", electron_file_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/folder_icon.png", electron_folder_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/ftp.png", electron_ftp_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/image_icon.png", electron_image_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/pause.png", electron_pause_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/play.png", electron_play_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/sfo_icon.png", electron_sfo_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/text_icon.png", electron_text_icon_png, 1),
-  DEFAULT_FILE("ux0:VitaShell/theme/Electron/settings.png", electron_settings_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/colors.txt", electron_colors_txt, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/archive_icon.png", electron_archive_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/audio_icon.png", electron_audio_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/battery.png", electron_battery_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/battery_bar_charge.png", electron_battery_bar_charge_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/battery_bar_green.png", electron_battery_bar_green_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/battery_bar_red.png", electron_battery_bar_red_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/bg_audioplayer.png", electron_bg_audioplayer_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/bg_browser.png", electron_bg_browser_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/bg_hexeditor.png", electron_bg_hexeditor_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/bg_photoviewer.png", electron_bg_photoviewer_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/bg_texteditor.png", electron_bg_texteditor_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/context.png", electron_context_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/context_more.png", electron_context_more_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/cover.png", electron_cover_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/dialog.png", electron_dialog_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/fastforward.png", electron_fastforward_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/fastrewind.png", electron_fastrewind_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/file_icon.png", electron_file_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/folder_icon.png", electron_folder_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/ftp.png", electron_ftp_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/image_icon.png", electron_image_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/pause.png", electron_pause_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/play.png", electron_play_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/sfo_icon.png", electron_sfo_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/text_icon.png", electron_text_icon_png, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/theme/Electron/settings.png", electron_settings_png, 1),
 
-  DEFAULT_FILE("ux0:VitaShell/module/umass.skprx", umass_skprx, 1),
+  DEFAULT_FILE(VITASHELL_HOME "/module/umass.skprx", umass_skprx, 1),
   
-  { "ux0:VitaShell/module/kernel.skprx",    (void *)&_binary_modules_kernel_kernel_skprx_start,
+  { VITASHELL_HOME "/module/kernel.skprx",    (void *)&_binary_modules_kernel_kernel_skprx_start,
                                                (int)&_binary_modules_kernel_kernel_skprx_size, 1 },
-  { "ux0:VitaShell/module/user.suprx",      (void *)&_binary_modules_user_user_suprx_start,
+  { VITASHELL_HOME "/module/user.suprx",      (void *)&_binary_modules_user_user_suprx_start,
                                                (int)&_binary_modules_user_user_suprx_size, 1 },
-  { "ux0:VitaShell/module/patch.skprx",     (void *)&_binary_modules_patch_patch_skprx_start,
+  { VITASHELL_HOME "/module/patch.skprx",     (void *)&_binary_modules_patch_patch_skprx_start,
                                                (int)&_binary_modules_patch_patch_skprx_size, 1 },
-  { "ux0:VitaShell/module/usbdevice.skprx", (void *)&_binary_modules_usbdevice_usbdevice_skprx_start,
+  { VITASHELL_HOME "/module/usbdevice.skprx", (void *)&_binary_modules_usbdevice_usbdevice_skprx_start,
                                                (int)&_binary_modules_usbdevice_usbdevice_skprx_size, 1 },
 };
 
@@ -314,13 +314,13 @@ static void finishNet() {
 
 void installDefaultFiles() {
   // Make VitaShell folders
-  sceIoMkdir("ux0:VitaShell", 0777);
-  sceIoMkdir("ux0:VitaShell/internal", 0777);
-  sceIoMkdir("ux0:VitaShell/language", 0777);
-  sceIoMkdir("ux0:VitaShell/module", 0777);
-  sceIoMkdir("ux0:VitaShell/theme", 0777);
-  sceIoMkdir("ux0:VitaShell/theme/Default", 0777);
-  sceIoMkdir("ux0:VitaShell/theme/Electron", 0777);
+  sceIoMkdir(VITASHELL_HOME, 0777);
+  sceIoMkdir(VITASHELL_HOME "/internal", 0777);
+  sceIoMkdir(VITASHELL_HOME "/language", 0777);
+  sceIoMkdir(VITASHELL_HOME "/module", 0777);
+  sceIoMkdir(VITASHELL_HOME "/theme", 0777);
+  sceIoMkdir(VITASHELL_HOME "/theme/Default", 0777);
+  sceIoMkdir(VITASHELL_HOME "/theme/Electron", 0777);
 
   // Write default files if they don't exist
   int i;
@@ -378,10 +378,12 @@ void initVitaShell() {
   // Init power tick thread
   initPowerTickThread();
 
+#ifdef VITASHELL_NETWORK_UPDATE
   // Delete VitaShell updater if available
   if (checkAppExist("VSUPDATER")) {
     deleteApp("VSUPDATER");
   }
+#endif
 
   // Install default files
   installDefaultFiles();
@@ -391,7 +393,7 @@ void initVitaShell() {
   SceUID search_modid;
   search_modid = _vshKernelSearchModuleByName("VitaShellPatch", search_unk);
   if(search_modid < 0) {
-    patch_modid = taiLoadKernelModule("ux0:VitaShell/module/patch.skprx", 0, NULL);
+    patch_modid = taiLoadKernelModule(VITASHELL_HOME "/module/patch.skprx", 0, NULL);
     if (patch_modid >= 0) {
       int res = taiStartKernelModule(patch_modid, 0, NULL, 0, NULL, NULL);
       if (res < 0)
@@ -400,14 +402,14 @@ void initVitaShell() {
   }
   search_modid = _vshKernelSearchModuleByName("VitaShellKernel2", search_unk);
   if(search_modid < 0) {
-    kernel_modid = taiLoadKernelModule("ux0:VitaShell/module/kernel.skprx", 0, NULL);
+    kernel_modid = taiLoadKernelModule(VITASHELL_HOME "/module/kernel.skprx", 0, NULL);
     if (kernel_modid >= 0) {
       int res = taiStartKernelModule(kernel_modid, 0, NULL, 0, NULL, NULL);
       if (res < 0)
         taiStopUnloadKernelModule(kernel_modid, 0, NULL, 0, NULL, NULL);
     }
   }
-  user_modid = sceKernelLoadStartModule("ux0:VitaShell/module/user.suprx", 0, NULL, 0, NULL, NULL);
+  user_modid = sceKernelLoadStartModule(VITASHELL_HOME "/module/user.suprx", 0, NULL, 0, NULL, NULL);
 
   // clear up recent folder frequently
   SceIoStat stat;

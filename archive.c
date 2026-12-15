@@ -1020,8 +1020,13 @@ static int addAllocation(ArchiveFileNode *node, uint64_t cluster, uint64_t *byte
 }
 
 int getArchivePathAllocation(const char *path, uint32_t cluster, uint64_t *bytes) {
-  if (is_psarc || cluster == 0)
+  if (cluster == 0)
     return VITASHELL_ERROR_INVALID_ARGUMENT;
+
+  if (is_psarc) {
+    *bytes = 0;
+    return getPsarcPathAllocation(path, cluster, bytes);
+  }
 
   ArchiveFileNode *node = findArchiveNode(archiveRelativePath(path));
   if (!node)

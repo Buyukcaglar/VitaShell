@@ -351,9 +351,22 @@ int checkFolderExist(const char *folder);
 char * getBaseDirectory(const char *path);
 char * getFilename(const char *path);
 
+// Adds `size` bytes, rounded up to whole `unit`-byte clusters, to *bytes
+static inline int addAllocatedSize(uint64_t *bytes, int64_t size, uint32_t unit) {
+  if (size < 0 || unit == 0 || (uint64_t)size > UINT64_MAX - (unit - 1))
+    return VITASHELL_ERROR_SIZE_OVERFLOW;
+  uint64_t add = ((uint64_t)size + unit - 1) / unit * unit;
+  if (*bytes + add < *bytes)
+    return VITASHELL_ERROR_SIZE_OVERFLOW;
+  *bytes += add;
+  return 0;
+}
+
 int getFileSize(const char *file);
 int getFileSha1(const char *file, uint8_t *pSha1Out, FileProcessParam *param);
 int getPathInfo(const char *path, uint64_t *size, uint32_t *folders, uint32_t *files, int (* handler)(const char *path));
+int getPathInfoAllocated(const char *path, uint32_t unit, uint64_t *allocated, uint64_t *size,
+                         uint32_t *folders, uint32_t *files, int (* handler)(const char *path));
 int removePath(const char *path, FileProcessParam *param);
 int copyFile(const char *src_path, const char *dst_path, FileProcessParam *param);
 int copyPath(const char *src_path, const char *dst_path, FileProcessParam *param);

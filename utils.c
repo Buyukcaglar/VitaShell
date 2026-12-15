@@ -123,6 +123,17 @@ int getDeviceFreeSpace(const char *path, uint64_t *free_size, uint32_t *cluster_
   return 0;
 }
 
+// Allocation unit of the device `path` is on, for space estimates. 1 (count logical bytes) when the
+// device reports no usable one; checkFreeSpace() is what reports a failed query.
+uint32_t getAllocationUnit(const char *path) {
+  uint64_t free_size = 0;
+  uint32_t cluster = 0;
+  if (getDeviceFreeSpace(path, &free_size, &cluster) < 0 ||
+      cluster < 512 || cluster > 16 * 1024 * 1024 || (cluster & (cluster - 1)))
+    return 1;
+  return cluster;
+}
+
 // 0 if `size` bytes fit; VITASHELL_ERROR_NOT_ENOUGH_SPACE (with the shortfall) if they do not;
 // the query's error if the free space is unknown. No dialog.
 int checkFreeSpace(const char *path, uint64_t size, uint64_t *shortfall) {

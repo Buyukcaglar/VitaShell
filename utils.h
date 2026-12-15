@@ -71,6 +71,7 @@ void errorDialog(int error);
 void infoDialog(const char *msg, ...);
 
 int getDeviceFreeSpace(const char *path, uint64_t *free_size, uint32_t *cluster_size);
+uint32_t getAllocationUnit(const char *path);
 int checkFreeSpace(const char *path, uint64_t size, uint64_t *shortfall);
 int checkMemoryCardFreeSpace(const char *path, uint64_t size);
 

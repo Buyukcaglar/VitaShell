@@ -65,7 +65,9 @@ SettingsMenuOption main_settings[] = {
     usbdevice_options, sizeof(usbdevice_options) / sizeof(char **), &vitashell_config.usbdevice },
   { VITASHELL_SETTINGS_SELECT_BUTTON,   SETTINGS_OPTION_TYPE_OPTIONS, NULL, NULL, 0,
     select_button_options, sizeof(select_button_options) / sizeof(char **), &vitashell_config.select_button },
+#ifdef VITASHELL_NETWORK_UPDATE
   { VITASHELL_SETTINGS_NO_AUTO_UPDATE,  SETTINGS_OPTION_TYPE_BOOLEAN, NULL, NULL, 0, NULL, 0, &vitashell_config.disable_autoupdate },
+#endif
   { VITASHELL_SETTINGS_WARNING_MESSAGE, SETTINGS_OPTION_TYPE_BOOLEAN, NULL, NULL, 0, NULL, 0, &vitashell_config.disable_warning },
 
   { VITASHELL_SETTINGS_RESTART_SHELL,   SETTINGS_OPTION_TYPE_CALLBACK, (void *)restartShell, NULL, 0, NULL, 0, NULL },
@@ -87,12 +89,16 @@ static SettingsMenu settings_menu;
 void loadSettingsConfig() {
   // Load settings config file
   memset(&vitashell_config, 0, sizeof(VitaShellConfig));
-  readConfig("ux0:VitaShell/settings.txt", settings_entries, sizeof(settings_entries) / sizeof(ConfigEntry));
+#ifdef VITASHELL_ALT_TITLE
+  // Test titles are driven over FTP: without a settings file, SELECT must not export storage over USB
+  vitashell_config.select_button = SELECT_BUTTON_MODE_FTP;
+#endif
+  readConfig(VITASHELL_HOME "/settings.txt", settings_entries, sizeof(settings_entries) / sizeof(ConfigEntry));
 }
 
 void saveSettingsConfig() {
   // Save settings config file
-  writeConfig("ux0:VitaShell/settings.txt", settings_entries, sizeof(settings_entries) / sizeof(ConfigEntry));
+  writeConfig(VITASHELL_HOME "/settings.txt", settings_entries, sizeof(settings_entries) / sizeof(ConfigEntry));
 
   if (sceKernelGetModel() == SCE_KERNEL_MODEL_VITATV) {
     vitashell_config.select_button = SELECT_BUTTON_MODE_FTP;
@@ -154,7 +160,7 @@ void openSettingsMenu() {
   if (theme_name)
     free(theme_name);
 
-  readConfig("ux0:VitaShell/theme/theme.txt", theme_entries, sizeof(theme_entries) / sizeof(ConfigEntry));
+  readConfig(VITASHELL_HOME "/theme/theme.txt", theme_entries, sizeof(theme_entries) / sizeof(ConfigEntry));
 
   // Get theme index in main tab
   int theme_index = -1;
@@ -169,7 +175,7 @@ void openSettingsMenu() {
 
   // Find all themes
   if (theme_index >= 0) {
-    SceUID dfd = sceIoDopen("ux0:VitaShell/theme");
+    SceUID dfd = sceIoDopen(VITASHELL_HOME "/theme");
     if (dfd >= 0) {
       theme_count = 0;
       theme = 0;
@@ -212,7 +218,7 @@ void closeSettingsMenu() {
       
     // Save theme config file
     theme_entries[0].value = &theme_options[theme];
-    writeConfig("ux0:VitaShell/theme/theme.txt", theme_entries, sizeof(theme_entries) / sizeof(ConfigEntry));
+    writeConfig(VITASHELL_HOME "/theme/theme.txt", theme_entries, sizeof(theme_entries) / sizeof(ConfigEntry));
     theme_entries[0].value = (void *)&theme_name;
   }
 }

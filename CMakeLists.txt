@@ -16,6 +16,26 @@ set(VITA_APP_NAME "VitaShell")
 set(VITA_TITLEID  "VITASHELL")
 set(VITA_VERSION  "02.02")
 
+# Only the VITASHELL title uses ux0:VitaShell. A build under another title ID (side-by-side tests)
+# keeps its settings, themes, bookmarks and modules in its own folder.
+if(VITA_TITLEID STREQUAL "VITASHELL")
+  set(VITASHELL_HOME_DIR "VitaShell")
+else()
+  set(VITASHELL_HOME_DIR "data/${VITA_TITLEID}")
+  add_definitions(-DVITASHELL_ALT_TITLE)
+endif()
+add_definitions("-DVITASHELL_HOME_DIR=\"${VITASHELL_HOME_DIR}\"")
+
+# The network updater installs the upstream release over the VITASHELL title, so it would replace
+# this fork (or, from another title, somebody else's VitaShell). Off unless asked for.
+option(NETWORK_UPDATE "Offer upstream VitaShell updates at startup" OFF)
+if(NETWORK_UPDATE)
+  if(NOT VITA_TITLEID STREQUAL "VITASHELL")
+    message(FATAL_ERROR "NETWORK_UPDATE needs the title ID VITASHELL, not ${VITA_TITLEID}")
+  endif()
+  add_definitions(-DVITASHELL_NETWORK_UPDATE)
+endif()
+
 # Flags and includes
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -O3 -std=gnu17 -Wno-unused-variable -Wno-unused-but-set-variable -Wno-format-truncation -fno-lto")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c+ + 11 -fno-rtti -fno-exceptions")
@@ -75,6 +95,11 @@ file(GLOB res_files RELATIVE
   resources/*.txt
   resources/*.bin
 )
+
+# The embedded updater application
+if(NOT NETWORK_UPDATE)
+  list(REMOVE_ITEM res_files resources/updater_eboot.bin resources/updater_param.bin)
+endif()
 
 # ugly hack
 add_resources(vitashell_res

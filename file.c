@@ -229,8 +229,10 @@ static int fileProgress(FileProcessParam *param, uint64_t add) {
   return param->cancelHandler && param->cancelHandler();
 }
 
-int getPathInfo(const char *path, uint64_t *size, uint32_t *folders,
-                uint32_t *files, int (* handler)(const char *path)) {
+// Like getPathInfo(); also adds to *allocated (if not NULL) the bytes the tree takes when every file
+// occupies whole `unit`-byte clusters and every folder at least one
+int getPathInfoAllocated(const char *path, uint32_t unit, uint64_t *allocated, uint64_t *size,
+                         uint32_t *folders, uint32_t *files, int (* handler)(const char *path)) {
   SceUID dfd = sceIoDopen(path);
   if (dfd >= 0) {
     char *new_path = malloc(MAX_PATH_LENGTH);
@@ -258,12 +260,19 @@ int getPathInfo(const char *path, uint64_t *size, uint32_t *folders,
         continue;
 
       if (SCE_S_ISDIR(dir.d_stat.st_mode)) {
-        ret = getPathInfo(new_path, size, folders, files, handler);
+        ret = getPathInfoAllocated(new_path, unit, allocated, size, folders, files, handler);
         if (ret <= 0)
           break;
       } else {
         if (size)
           (*size) += dir.d_stat.st_size;
+
+        if (allocated) {
+          ret = addAllocatedSize(allocated, dir.d_stat.st_size, unit);
+          if (ret < 0)
+            break;
+          ret = 1;
+        }
 
         if (files)
           (*files)++;
@@ -280,11 +289,17 @@ int getPathInfo(const char *path, uint64_t *size, uint32_t *folders,
 
     if (folders)
       (*folders)++;
+
+    if (allocated) {
+      ret = addAllocatedSize(allocated, unit, unit);
+      if (ret < 0)
+        return ret;
+    }
   } else {
     if (handler && handler(path))
       return 1;
 
-    if (size) {
+    if (size || allocated) {
       SceIoStat stat;
       memset(&stat, 0, sizeof(SceIoStat));
 
@@ -292,7 +307,14 @@ int getPathInfo(const char *path, uint64_t *size, uint32_t *folders,
       if (res < 0)
         return res;
 
-      (*size) += stat.st_size;
+      if (size)
+        (*size) += stat.st_size;
+
+      if (allocated) {
+        res = addAllocatedSize(allocated, stat.st_size, unit);
+        if (res < 0)
+          return res;
+      }
     }
 
     if (files)
@@ -300,6 +322,11 @@ int getPathInfo(const char *path, uint64_t *size, uint32_t *folders,
   }
 
   return 1;
+}
+
+int getPathInfo(const char *path, uint64_t *size, uint32_t *folders,
+                uint32_t *files, int (* handler)(const char *path)) {
+  return getPathInfoAllocated(path, 1, NULL, size, folders, files, handler);
 }
 
 int removePath(const char *path, FileProcessParam *param) {

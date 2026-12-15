@@ -254,8 +254,9 @@ int copy_thread(SceSize args_size, CopyArguments *args) {
     }
 
     // Get src paths info
-    uint64_t total = 0, size = 0;
+    uint64_t total = 0, size = 0, allocated = 0;
     uint32_t folders = 0, files = 0;
+    uint32_t unit = getAllocationUnit(args->file_list->path);
 
     copy_entry = args->copy_list->head;
 
@@ -266,8 +267,14 @@ int copy_thread(SceSize args_size, CopyArguments *args) {
       int res;
       if (args->copy_mode == COPY_MODE_EXTRACT) {
         res = getArchivePathInfo(src_path, &size, &folders, &files, NULL);
+        if (res >= 0) {
+          uint64_t bytes = 0;
+          res = getArchivePathAllocation(src_path, unit, &bytes);
+          if (res >= 0)
+            res = addAllocatedSize(&allocated, bytes, 1);
+        }
       } else {
-        res = getPathInfo(src_path, &size, &folders, &files, NULL);
+        res = getPathInfoAllocated(src_path, unit, &allocated, &size, &folders, &files, NULL);
       }
 
       // An incomplete walk would understate the space needed: stop before writing anything
@@ -284,8 +291,8 @@ int copy_thread(SceSize args_size, CopyArguments *args) {
     if (args->copy_mode == COPY_MODE_MOVE)
       total += files + folders;
 
-    // Check memory card free space
-    if (checkMemoryCardFreeSpace(args->file_list->path, size))
+    // Check memory card free space: whole clusters on the destination, not logical bytes
+    if (checkMemoryCardFreeSpace(args->file_list->path, allocated))
       goto EXIT;
 
     // Update thread
@@ -566,15 +573,21 @@ int export_thread(SceSize args_size, ExportArguments *args) {
   FileListEntry *mark_entry = NULL;
 
   // Get paths info
-  uint64_t size = 0;
+  uint64_t size = 0, allocated = 0;
   uint32_t files = 0;
+  uint32_t unit = getAllocationUnit("ux0:");
 
   mark_entry = head;
 
   int i;
   for (i = 0; i < count; i++) {
     snprintf(path, MAX_PATH_LENGTH, "%s%s", args->file_list->path, mark_entry->name);
-    getPathInfo(path, &size, NULL, &files, mediaPathHandler);
+    int res = getPathInfoAllocated(path, unit, &allocated, &size, NULL, &files, mediaPathHandler);
+    if (res < 0) {
+      closeWaitDialog();
+      errorDialog(res);
+      goto EXIT;
+    }
     mark_entry = mark_entry->next;
   }
 
@@ -586,7 +599,7 @@ int export_thread(SceSize args_size, ExportArguments *args) {
   }
 
   // Check memory card free space
-  if (checkMemoryCardFreeSpace("ux0:", size))
+  if (checkMemoryCardFreeSpace("ux0:", allocated))
     goto EXIT;
 
   // Update thread
